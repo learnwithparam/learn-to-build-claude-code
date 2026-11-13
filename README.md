@@ -1,3 +1,7 @@
+> **Archived.** This course moved to [learnwithparam/agentic-cli-workshop](https://github.com/learnwithparam/agentic-cli-workshop).
+>
+> This repo stays here for reference and gets no more updates.
+
 # Build Your Own Claude Code Workshop
 
 ![AI Bootcamp Open Graph preview](https://www.learnwithparam.com/ai-bootcamp/opengraph-image)
