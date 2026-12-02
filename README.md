@@ -81,6 +81,10 @@ flowchart LR
 
 All model calls go through one file, `llm.py`. It sends the request, counts the cost and stops a run at a spend cap. Each module still runs its own loop, so you can read it.
 
+A real run of module 03. The agent asks before it deletes a file, and the user says no.
+
+![A real run of module 03. The agent asks before it deletes a file, and the user says no](docs/images/permission-gate.png)
+
 ## Lessons
 | # | Module | What it adds | Key idea |
 | --- | --- | --- | --- |

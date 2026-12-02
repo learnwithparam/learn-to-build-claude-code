@@ -1,0 +1,11 @@
+{
+  "name": "07-task-system",
+  "ok": true,
+  "date": "2026-12-03",
+  "models": [
+    "anthropic/claude-haiku-5-5"
+  ],
+  "calls": 4,
+  "cost_usd": 0.000714,
+  "error": ""
+}
