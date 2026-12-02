@@ -1,213 +1,178 @@
 ---
 name: mcp-builder
-description: Build MCP (Model Context Protocol) servers that give Claude new capabilities. Use when user wants to create an MCP server, add tools to Claude, or integrate external services.
+description: Build MCP (Model Context Protocol) servers that give Claude new tools. Use it when the user wants to make an MCP server, add tools to Claude, or connect an outside service.
 ---
 
-# MCP Server Building Skill
+# Build an MCP server
 
-You now have expertise in building MCP (Model Context Protocol) servers. MCP enables Claude to interact with external services through a standardized protocol.
+MCP is the Model Context Protocol. It is a shared way for an AI app to talk to an outside program. That program is called an MCP server.
 
-## What is MCP?
+## What a server offers
 
-MCP servers expose:
-- **Tools**: Functions Claude can call (like API endpoints)
-- **Resources**: Data Claude can read (like files or database records)
-- **Prompts**: Pre-built prompt templates
+An MCP server can offer three kinds of things:
+- **Tools**: functions Claude can call, like API endpoints.
+- **Resources**: data Claude can read, like files or rows in a table.
+- **Prompts**: ready-made prompt templates.
 
-## Quick Start: Python MCP Server
+## A Python server
 
-### 1. Project Setup
+### 1. Set up
 
 ```bash
-# Create project
 mkdir my-mcp-server && cd my-mcp-server
-python3 -m venv venv && source venv/bin/activate
-
-# Install MCP SDK
-pip install mcp
+python3 -m venv .venv && source .venv/bin/activate
+pip install "mcp[cli]>=1.2,<2"
 ```
 
-### 2. Basic Server Template
+### 2. Write the server
+
+`FastMCP` turns a typed Python function into a tool. The docstring becomes the tool's description.
 
 ```python
-#!/usr/bin/env python3
-"""my_server.py - A simple MCP server"""
+"""my_server.py: a small MCP server."""
 
-from mcp.server import Server
-from mcp.server.stdio import stdio_server
-from mcp.types import Tool, TextContent
+from mcp.server.fastmcp import FastMCP
 
-# Create server instance
-server = Server("my-server")
+mcp = FastMCP("my-server")
 
-# Define a tool
-@server.tool()
-async def hello(name: str) -> str:
-    """Say hello to someone.
 
-    Args:
-        name: The name to greet
-    """
+@mcp.tool()
+def hello(name: str) -> str:
+    """Say hello to someone."""
     return f"Hello, {name}!"
 
-@server.tool()
-async def add_numbers(a: int, b: int) -> str:
-    """Add two numbers together.
 
-    Args:
-        a: First number
-        b: Second number
-    """
-    return str(a + b)
+@mcp.tool()
+def add_numbers(a: int, b: int) -> int:
+    """Add two numbers."""
+    return a + b
 
-# Run server
-async def main():
-    async with stdio_server() as (read, write):
-        await server.run(read, write)
 
 if __name__ == "__main__":
-    import asyncio
-    asyncio.run(main())
+    mcp.run()
 ```
 
-### 3. Register with Claude
+`mcp.run()` talks over stdin and stdout. That is how Claude Code starts a local server.
 
-Add to `~/.claude/mcp.json`:
-```json
-{
-  "mcpServers": {
-    "my-server": {
-      "command": "python3",
-      "args": ["/path/to/my_server.py"]
-    }
-  }
-}
+### 3. Add it to Claude Code
+
+```bash
+claude mcp add my-server -- python3 /full/path/to/my_server.py
+claude mcp list
 ```
 
-## TypeScript MCP Server
+## A TypeScript server
 
-### 1. Setup
+### 1. Set up
 
 ```bash
 mkdir my-mcp-server && cd my-mcp-server
 npm init -y
-npm install @modelcontextprotocol/sdk
+npm pkg set type=module
+npm install @modelcontextprotocol/sdk@1 zod@3
+npm install -D tsx typescript
 ```
 
-### 2. Template
+### 2. Write the server
 
 ```typescript
 // src/index.ts
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
 
-const server = new Server({
-  name: "my-server",
-  version: "1.0.0",
-});
+const server = new McpServer({ name: "my-server", version: "1.0.0" });
 
-// Define tools
-server.setRequestHandler("tools/list", async () => ({
-  tools: [
-    {
-      name: "hello",
-      description: "Say hello to someone",
-      inputSchema: {
-        type: "object",
-        properties: {
-          name: { type: "string", description: "Name to greet" },
-        },
-        required: ["name"],
-      },
-    },
-  ],
-}));
+server.registerTool(
+  "hello",
+  {
+    description: "Say hello to someone",
+    inputSchema: { name: z.string().describe("Name to greet") },
+  },
+  async ({ name }) => ({ content: [{ type: "text", text: `Hello, ${name}!` }] }),
+);
 
-server.setRequestHandler("tools/call", async (request) => {
-  if (request.params.name === "hello") {
-    const name = request.params.arguments.name;
-    return { content: [{ type: "text", text: `Hello, ${name}!` }] };
-  }
-  throw new Error("Unknown tool");
-});
-
-// Start server
-const transport = new StdioServerTransport();
-server.connect(transport);
+await server.connect(new StdioServerTransport());
 ```
 
-## Advanced Patterns
+Add it with `claude mcp add my-server -- npx tsx /full/path/to/src/index.ts`.
 
-### External API Integration
+## More patterns
+
+### Call an outside API
 
 ```python
 import httpx
-from mcp.server import Server
+from mcp.server.fastmcp import FastMCP
 
-server = Server("weather-server")
+mcp = FastMCP("weather-server")
 
-@server.tool()
+
+@mcp.tool()
 async def get_weather(city: str) -> str:
-    """Get current weather for a city."""
+    """Get the weather now for a city."""
     async with httpx.AsyncClient() as client:
         resp = await client.get(
-            f"https://api.weatherapi.com/v1/current.json",
-            params={"key": "YOUR_API_KEY", "q": city}
+            "https://api.weatherapi.com/v1/current.json",
+            params={"key": "YOUR_API_KEY", "q": city},
         )
-        data = resp.json()
-        return f"{city}: {data['current']['temp_c']}C, {data['current']['condition']['text']}"
+    data = resp.json()["current"]
+    return f"{city}: {data['temp_c']}C, {data['condition']['text']}"
 ```
 
-### Database Access
+Read the key from the server's settings. Do not write it in the code.
+
+### Read a database
+
+Open the file read-only. Then a bad query cannot change the data.
 
 ```python
 import sqlite3
-from mcp.server import Server
+from mcp.server.fastmcp import FastMCP
 
-server = Server("db-server")
+mcp = FastMCP("db-server")
 
-@server.tool()
-async def query_db(sql: str) -> str:
-    """Execute a read-only SQL query."""
-    if not sql.strip().upper().startswith("SELECT"):
-        return "Error: Only SELECT queries allowed"
 
-    conn = sqlite3.connect("data.db")
-    cursor = conn.execute(sql)
-    rows = cursor.fetchall()
-    conn.close()
-    return str(rows)
+@mcp.tool()
+def query_db(sql: str) -> str:
+    """Run a read-only SQL query."""
+    with sqlite3.connect("file:data.db?mode=ro", uri=True) as conn:
+        return str(conn.execute(sql).fetchall())
 ```
 
-### Resources (Read-only Data)
+### Resources
+
+A resource is data Claude can read. It has a URI. A URI with `{path}` in it is a template.
 
 ```python
-@server.resource("config://settings")
-async def get_settings() -> str:
-    """Application settings."""
-    return open("settings.json").read()
+@mcp.resource("config://settings")
+def get_settings() -> str:
+    """The app settings."""
+    with open("settings.json") as f:
+        return f.read()
 
-@server.resource("file://{path}")
-async def read_file(path: str) -> str:
-    """Read a file from the workspace."""
-    return open(path).read()
+
+@mcp.resource("file://{path}")
+def read_file(path: str) -> str:
+    """Read a file from the work folder."""
+    with open(path) as f:
+        return f.read()
 ```
 
-## Testing
+## Test it
+
+The MCP Inspector is a web page for trying a server by hand. You can list its tools and call them.
 
 ```bash
-# Test with MCP Inspector
-npx @anthropics/mcp-inspector python3 my_server.py
-
-# Or send test messages directly
-echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | python3 my_server.py
+npx @modelcontextprotocol/inspector python3 my_server.py
+npx @modelcontextprotocol/inspector npx tsx src/index.ts
 ```
 
-## Best Practices
+## Good habits
 
-1. **Clear tool descriptions**: Claude uses these to decide when to call tools
-2. **Input validation**: Always validate and sanitize inputs
-3. **Error handling**: Return meaningful error messages
-4. **Async by default**: Use async/await for I/O operations
-5. **Security**: Never expose sensitive operations without auth
-6. **Idempotency**: Tools should be safe to retry
+1. **Clear descriptions**: Claude reads them to choose a tool.
+2. **Check input**: never trust the values a tool gets.
+3. **Clear errors**: say what went wrong and how to fix it.
+4. **Async for slow work**: use `async` for network and file calls.
+5. **Keep it safe**: guard any tool that can change or delete things.
+6. **Safe to retry**: a tool that runs twice should do no harm.

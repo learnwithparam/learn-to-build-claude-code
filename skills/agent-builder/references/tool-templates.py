@@ -1,264 +1,134 @@
-"""
-Tool Templates - Copy and customize these for your agent.
+"""Tool templates. Copy the ones you need into your agent.
 
-Each tool needs:
-1. Definition (JSON schema for the model)
-2. Implementation (Python function)
+Each tool has two parts: a definition the model reads, and a Python function that does the work.
+`execute_tool` maps a tool call to its function.
 """
 
-from pathlib import Path
 import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+import llm  # noqa: E402
 
 WORKDIR = Path.cwd()
 
-
-# =============================================================================
-# TOOL DEFINITIONS (for TOOLS list)
-# =============================================================================
-
-BASH_TOOL = {
-    "name": "bash",
-    "description": "Run a shell command. Use for: ls, find, grep, git, npm, python, etc.",
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "command": {
-                "type": "string",
-                "description": "The shell command to execute"
-            }
-        },
-        "required": ["command"],
-    },
-}
+BASH_TOOL = llm.tool(
+    "bash",
+    "Run a shell command. Use it for ls, find, grep, git, python and the like.",
+    command={"type": "string", "description": "The shell command to run"},
+)
 
 READ_FILE_TOOL = {
-    "name": "read_file",
-    "description": "Read file contents. Returns UTF-8 text.",
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "path": {
-                "type": "string",
-                "description": "Relative path to the file"
+    "type": "function",
+    "function": {
+        "name": "read_file",
+        "description": "Read a text file.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the file, inside the work folder"},
+                "limit": {"type": "integer", "description": "Most lines to read. Leave out to read all."},
             },
-            "limit": {
-                "type": "integer",
-                "description": "Max lines to read (default: all)"
-            },
+            "required": ["path"],
         },
-        "required": ["path"],
     },
 }
 
-WRITE_FILE_TOOL = {
-    "name": "write_file",
-    "description": "Write content to a file. Creates parent directories if needed.",
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "path": {
-                "type": "string",
-                "description": "Relative path for the file"
+WRITE_FILE_TOOL = llm.tool(
+    "write_file",
+    "Write text to a file. Makes the folders it needs.",
+    path={"type": "string", "description": "Path for the file, inside the work folder"},
+    content={"type": "string", "description": "The text to write"},
+)
+
+EDIT_FILE_TOOL = llm.tool(
+    "edit_file",
+    "Replace one exact piece of text in a file.",
+    path={"type": "string", "description": "Path to the file, inside the work folder"},
+    old_text={"type": "string", "description": "The exact text to find"},
+    new_text={"type": "string", "description": "The text to put in its place"},
+)
+
+TODO_WRITE_TOOL = llm.tool(
+    "TodoWrite",
+    "Replace the task list. Use it to plan and to track progress.",
+    items={
+        "type": "array",
+        "description": "The full list of tasks",
+        "items": {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string", "description": "What to do"},
+                "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+                "activeForm": {"type": "string", "description": "What is happening now, such as 'Reading files'"},
             },
-            "content": {
-                "type": "string",
-                "description": "Content to write"
-            },
+            "required": ["content", "status", "activeForm"],
         },
-        "required": ["path", "content"],
     },
-}
+)
 
-EDIT_FILE_TOOL = {
-    "name": "edit_file",
-    "description": "Replace exact text in a file. Use for surgical edits.",
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "path": {
-                "type": "string",
-                "description": "Relative path to the file"
-            },
-            "old_text": {
-                "type": "string",
-                "description": "Exact text to find (must match precisely)"
-            },
-            "new_text": {
-                "type": "string",
-                "description": "Replacement text"
-            },
-        },
-        "required": ["path", "old_text", "new_text"],
-    },
-}
+TOOLS = [BASH_TOOL, READ_FILE_TOOL, WRITE_FILE_TOOL, EDIT_FILE_TOOL]
 
-TODO_WRITE_TOOL = {
-    "name": "TodoWrite",
-    "description": "Update the task list. Use to plan and track progress.",
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "items": {
-                "type": "array",
-                "description": "Complete list of tasks",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "content": {"type": "string", "description": "Task description"},
-                        "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
-                        "activeForm": {"type": "string", "description": "Present tense, e.g. 'Reading files'"},
-                    },
-                    "required": ["content", "status", "activeForm"],
-                },
-            }
-        },
-        "required": ["items"],
-    },
-}
-
-TASK_TOOL_TEMPLATE = """
-# Generate dynamically with agent types
-TASK_TOOL = {
-    "name": "Task",
-    "description": f"Spawn a subagent for a focused subtask.\\n\\nAgent types:\\n{get_agent_descriptions()}",
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "description": {"type": "string", "description": "Short task name (3-5 words)"},
-            "prompt": {"type": "string", "description": "Detailed instructions"},
-            "agent_type": {"type": "string", "enum": list(AGENT_TYPES.keys())},
-        },
-        "required": ["description", "prompt", "agent_type"],
-    },
-}
-"""
-
-
-# =============================================================================
-# TOOL IMPLEMENTATIONS
-# =============================================================================
 
 def safe_path(p: str) -> Path:
-    """
-    Security: Ensure path stays within workspace.
-    Prevents ../../../etc/passwd attacks.
-    """
+    """Stop a path such as ../../etc/passwd from leaving the work folder."""
     path = (WORKDIR / p).resolve()
-    if not path.is_relative_to(WORKDIR):
-        raise ValueError(f"Path escapes workspace: {p}")
+    if not path.is_relative_to(WORKDIR.resolve()):
+        raise ValueError(f"Path leaves the work folder: {p}")
     return path
 
 
 def run_bash(command: str) -> str:
-    """
-    Execute shell command with safety checks.
-
-    Safety features:
-    - Blocks obviously dangerous commands
-    - 60 second timeout
-    - Output truncated to 50KB
-    """
+    """Run a command. Block a few clearly harmful ones, stop after 60 seconds, cut long output."""
     dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
     if any(d in command for d in dangerous):
-        return "Error: Dangerous command blocked"
-
+        return "Error: dangerous command blocked"
     try:
         result = subprocess.run(
-            command,
-            shell=True,
-            cwd=WORKDIR,
-            capture_output=True,
-            text=True,
-            timeout=60
+            command, shell=True, cwd=WORKDIR, capture_output=True, text=True, timeout=60
         )
-        output = (result.stdout + result.stderr).strip()
-        return output[:50000] if output else "(no output)"
-
     except subprocess.TimeoutExpired:
-        return "Error: Command timed out (60s)"
-    except Exception as e:
-        return f"Error: {e}"
+        return "Error: the command ran for more than 60 seconds"
+    output = (result.stdout + result.stderr).strip()
+    return output[:50_000] or "(no output)"
 
 
-def run_read_file(path: str, limit: int = None) -> str:
-    """
-    Read file contents with optional line limit.
-
-    Features:
-    - Safe path resolution
-    - Optional line limit for large files
-    - Output truncated to 50KB
-    """
+def run_read_file(path: str, limit: int | None = None) -> str:
     try:
-        text = safe_path(path).read_text()
-        lines = text.splitlines()
-
-        if limit and limit < len(lines):
-            lines = lines[:limit]
-            lines.append(f"... ({len(text.splitlines()) - limit} more lines)")
-
-        return "\n".join(lines)[:50000]
-
-    except Exception as e:
-        return f"Error: {e}"
+        lines = safe_path(path).read_text().splitlines()
+    except (OSError, ValueError) as error:
+        return f"Error: {error}"
+    if limit and limit < len(lines):
+        lines = lines[:limit] + [f"... ({len(lines) - limit} more lines)"]
+    return "\n".join(lines)[:50_000]
 
 
 def run_write_file(path: str, content: str) -> str:
-    """
-    Write content to file, creating parent directories if needed.
-
-    Features:
-    - Safe path resolution
-    - Auto-creates parent directories
-    - Returns byte count for confirmation
-    """
     try:
-        fp = safe_path(path)
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_text(content)
-        return f"Wrote {len(content)} bytes to {path}"
-
-    except Exception as e:
-        return f"Error: {e}"
+        target = safe_path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+    except (OSError, ValueError) as error:
+        return f"Error: {error}"
+    return f"Wrote {len(content)} characters to {path}"
 
 
 def run_edit_file(path: str, old_text: str, new_text: str) -> str:
-    """
-    Replace exact text in a file (surgical edit).
-
-    Features:
-    - Exact string matching (not regex)
-    - Only replaces first occurrence (safety)
-    - Clear error if text not found
-    """
+    """Replace the first match only, and say so when the text is not there."""
     try:
-        fp = safe_path(path)
-        content = fp.read_text()
-
+        target = safe_path(path)
+        content = target.read_text()
         if old_text not in content:
-            return f"Error: Text not found in {path}"
+            return f"Error: text not found in {path}"
+        target.write_text(content.replace(old_text, new_text, 1))
+    except (OSError, ValueError) as error:
+        return f"Error: {error}"
+    return f"Edited {path}"
 
-        new_content = content.replace(old_text, new_text, 1)
-        fp.write_text(new_content)
-        return f"Edited {path}"
-
-    except Exception as e:
-        return f"Error: {e}"
-
-
-# =============================================================================
-# DISPATCHER PATTERN
-# =============================================================================
 
 def execute_tool(name: str, args: dict) -> str:
-    """
-    Dispatch tool call to implementation.
-
-    This pattern makes it easy to add new tools:
-    1. Add definition to TOOLS list
-    2. Add implementation function
-    3. Add case to this dispatcher
-    """
+    """To add a tool: write its definition, write its function, add a line here."""
     if name == "bash":
         return run_bash(args["command"])
     if name == "read_file":
@@ -267,5 +137,4 @@ def execute_tool(name: str, args: dict) -> str:
         return run_write_file(args["path"], args["content"])
     if name == "edit_file":
         return run_edit_file(args["path"], args["old_text"], args["new_text"])
-    # Add more tools here...
     return f"Unknown tool: {name}"

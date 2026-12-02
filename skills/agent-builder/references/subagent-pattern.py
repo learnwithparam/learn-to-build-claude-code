@@ -1,243 +1,90 @@
-"""
-Subagent Pattern - How to implement Task tool for context isolation.
+"""Subagent pattern: a Task tool that runs a child agent with a fresh, empty history.
 
-The key insight: spawn child agents with ISOLATED context to prevent
-"context pollution" where exploration details fill up the main conversation.
+The child does the noisy work. The parent sees only its final answer, so the parent's history
+stays short.
+
+Use it from your main agent:
+
+    TOOLS = BASE_TOOLS + [TASK_TOOL]
+
+    def execute_tool(name, args):
+        if name == "Task":
+            return run_task(**args, workdir=WORKDIR, base_tools=BASE_TOOLS, execute_tool=execute_tool)
+        ...
 """
 
-import time
 import sys
+import time
+from pathlib import Path
 
-# Assuming client, MODEL, execute_tool are defined elsewhere
-
-
-# =============================================================================
-# AGENT TYPE REGISTRY
-# =============================================================================
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+import llm  # noqa: E402
 
 AGENT_TYPES = {
-    # Explore: Read-only, for searching and analyzing
     "explore": {
-        "description": "Read-only agent for exploring code, finding files, searching",
-        "tools": ["bash", "read_file"],  # No write access!
-        "prompt": "You are an exploration agent. Search and analyze, but NEVER modify files. Return a concise summary of what you found.",
+        "description": "Read-only agent for finding files and reading code",
+        "tools": ["bash", "read_file"],
+        "prompt": "You explore. Search and read, but never change a file. Return a short summary of what you found.",
     },
-
-    # Code: Full-powered, for implementation
     "code": {
-        "description": "Full agent for implementing features and fixing bugs",
-        "tools": "*",  # All tools
-        "prompt": "You are a coding agent. Implement the requested changes efficiently. Return a summary of what you changed.",
+        "description": "Full agent for building features and fixing bugs",
+        "tools": "*",
+        "prompt": "You write code. Make the change asked for. Return a short summary of what you changed.",
     },
-
-    # Plan: Read-only, for design work
     "plan": {
-        "description": "Planning agent for designing implementation strategies",
-        "tools": ["bash", "read_file"],  # Read-only
-        "prompt": "You are a planning agent. Analyze the codebase and output a numbered implementation plan. Do NOT make any changes.",
+        "description": "Read-only agent that designs a plan",
+        "tools": ["bash", "read_file"],
+        "prompt": "You plan. Read the code and return a numbered plan. Do not change anything.",
     },
-
-    # Add your own types here...
-    # "test": {
-    #     "description": "Testing agent for running and analyzing tests",
-    #     "tools": ["bash", "read_file"],
-    #     "prompt": "Run tests and report results. Don't modify code.",
-    # },
 }
 
 
 def get_agent_descriptions() -> str:
-    """Generate descriptions for Task tool schema."""
-    return "\n".join(
-        f"- {name}: {cfg['description']}"
-        for name, cfg in AGENT_TYPES.items()
-    )
+    return "\n".join(f"- {name}: {cfg['description']}" for name, cfg in AGENT_TYPES.items())
 
 
 def get_tools_for_agent(agent_type: str, base_tools: list) -> list:
-    """
-    Filter tools based on agent type.
-
-    '*' means all base tools.
-    Otherwise, whitelist specific tool names.
-
-    Note: Subagents don't get Task tool to prevent infinite recursion.
-    """
-    allowed = AGENT_TYPES.get(agent_type, {}).get("tools", "*")
-
+    """'*' means every base tool. The Task tool is never in base_tools, so a child cannot spawn more."""
+    allowed = AGENT_TYPES[agent_type]["tools"]
     if allowed == "*":
-        return base_tools  # All base tools, but NOT Task
-
-    return [t for t in base_tools if t["name"] in allowed]
-
-
-# =============================================================================
-# TASK TOOL DEFINITION
-# =============================================================================
-
-TASK_TOOL = {
-    "name": "Task",
-    "description": f"""Spawn a subagent for a focused subtask.
-
-Subagents run in ISOLATED context - they don't see parent's history.
-Use this to keep the main conversation clean.
-
-Agent types:
-{get_agent_descriptions()}
-
-Example uses:
-- Task(explore): "Find all files using the auth module"
-- Task(plan): "Design a migration strategy for the database"
-- Task(code): "Implement the user registration form"
-""",
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "description": {
-                "type": "string",
-                "description": "Short task name (3-5 words) for progress display"
-            },
-            "prompt": {
-                "type": "string",
-                "description": "Detailed instructions for the subagent"
-            },
-            "agent_type": {
-                "type": "string",
-                "enum": list(AGENT_TYPES.keys()),
-                "description": "Type of agent to spawn"
-            },
-        },
-        "required": ["description", "prompt", "agent_type"],
-    },
-}
+        return base_tools
+    return [t for t in base_tools if t["function"]["name"] in allowed]
 
 
-# =============================================================================
-# SUBAGENT EXECUTION
-# =============================================================================
+TASK_TOOL = llm.tool(
+    "Task",
+    "Start a subagent for one focused job. It does not see this conversation. "
+    "It returns only its final answer.\n\nAgent types:\n" + get_agent_descriptions(),
+    description={"type": "string", "description": "Short name for the job, three to five words"},
+    prompt={"type": "string", "description": "Full instructions for the subagent"},
+    agent_type={"type": "string", "enum": list(AGENT_TYPES)},
+)
 
-def run_task(description: str, prompt: str, agent_type: str,
-             client, model: str, workdir, base_tools: list, execute_tool) -> str:
-    """
-    Execute a subagent task with isolated context.
 
-    Key concepts:
-    1. ISOLATED HISTORY - subagent starts fresh, no parent context
-    2. FILTERED TOOLS - based on agent type permissions
-    3. AGENT-SPECIFIC PROMPT - specialized behavior
-    4. RETURNS SUMMARY ONLY - parent sees just the final result
-
-    Args:
-        description: Short name for progress display
-        prompt: Detailed instructions for subagent
-        agent_type: Key from AGENT_TYPES
-        client: Anthropic client
-        model: Model to use
-        workdir: Working directory
-        base_tools: List of tool definitions
-        execute_tool: Function to execute tools
-
-    Returns:
-        Final text output from subagent
-    """
+def run_task(
+    description: str, prompt: str, agent_type: str, workdir, base_tools: list, execute_tool
+) -> str:
     if agent_type not in AGENT_TYPES:
-        return f"Error: Unknown agent type '{agent_type}'"
+        return f"Error: unknown agent type '{agent_type}'"
+    system = (
+        f"You are a {agent_type} subagent in {workdir}.\n"
+        f"{AGENT_TYPES[agent_type]['prompt']}"
+    )
+    tools = get_tools_for_agent(agent_type, base_tools)
+    messages = [{"role": "user", "content": prompt}]
 
-    config = AGENT_TYPES[agent_type]
-
-    # Agent-specific system prompt
-    sub_system = f"""You are a {agent_type} subagent at {workdir}.
-
-{config["prompt"]}
-
-Complete the task and return a clear, concise summary."""
-
-    # Filtered tools for this agent type
-    sub_tools = get_tools_for_agent(agent_type, base_tools)
-
-    # KEY: ISOLATED message history!
-    # The subagent starts fresh, doesn't see parent's conversation
-    sub_messages = [{"role": "user", "content": prompt}]
-
-    # Progress display
     print(f"  [{agent_type}] {description}")
     start = time.time()
     tool_count = 0
-
-    # Run the same agent loop (but silently)
     while True:
-        response = client.messages.create(
-            model=model,
-            system=sub_system,
-            messages=sub_messages,
-            tools=sub_tools,
-            max_tokens=8000,
-        )
-
-        # Check if done
-        if response.stop_reason != "tool_use":
+        reply = llm.chat(system=system, messages=messages, tools=tools)
+        messages.append(reply.message)
+        if not reply.tool_calls:
             break
-
-        # Execute tools
-        tool_calls = [b for b in response.content if b.type == "tool_use"]
-        results = []
-
-        for tc in tool_calls:
+        for call in reply.tool_calls:
             tool_count += 1
-            output = execute_tool(tc.name, tc.input)
-            results.append({
-                "type": "tool_result",
-                "tool_use_id": tc.id,
-                "content": output
-            })
+            output = execute_tool(call.name, call.args)
+            messages.append(llm.tool_result(call, output))
 
-            # Update progress (in-place on same line)
-            elapsed = time.time() - start
-            sys.stdout.write(
-                f"\r  [{agent_type}] {description} ... {tool_count} tools, {elapsed:.1f}s"
-            )
-            sys.stdout.flush()
-
-        sub_messages.append({"role": "assistant", "content": response.content})
-        sub_messages.append({"role": "user", "content": results})
-
-    # Final progress update
-    elapsed = time.time() - start
-    sys.stdout.write(
-        f"\r  [{agent_type}] {description} - done ({tool_count} tools, {elapsed:.1f}s)\n"
-    )
-
-    # Extract and return ONLY the final text
-    # This is what the parent agent sees - a clean summary
-    for block in response.content:
-        if hasattr(block, "text"):
-            return block.text
-
-    return "(subagent returned no text)"
-
-
-# =============================================================================
-# USAGE EXAMPLE
-# =============================================================================
-
-"""
-# In your main agent's execute_tool function:
-
-def execute_tool(name: str, args: dict) -> str:
-    if name == "Task":
-        return run_task(
-            description=args["description"],
-            prompt=args["prompt"],
-            agent_type=args["agent_type"],
-            client=client,
-            model=MODEL,
-            workdir=WORKDIR,
-            base_tools=BASE_TOOLS,
-            execute_tool=execute_tool  # Pass self for recursion
-        )
-    # ... other tools ...
-
-
-# In your TOOLS list:
-TOOLS = BASE_TOOLS + [TASK_TOOL]
-"""
+    print(f"  [{agent_type}] {description}: done, {tool_count} tools, {time.time() - start:.1f}s")
+    return reply.text or "(the subagent returned no text)"

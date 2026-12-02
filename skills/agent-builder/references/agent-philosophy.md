@@ -1,144 +1,112 @@
-# The Philosophy of Agents
+# Why agents work
 
-> **The model already knows how to be an agent. Your job is to get out of the way.**
+> The model already knows how to act. Your code gives it the chance.
 
-## The Fundamental Insight
+## The main point
 
-Strip away every framework, every library, every architectural pattern. What remains?
+Take away every framework and every library. What is left?
 
-A loop. A model. An invitation to act.
+A loop, a model, and a chance to act.
 
-The agent is not the code. The agent is the model itself - a vast neural network trained on humanity's collective problem-solving, reasoning, and tool use. The code merely provides the opportunity for the model to express its agency.
+The agent is not the code. The agent is the model. It learned from a huge amount of human work. It has seen how people solve problems, use tools and make plans. The code only lets it act on what it knows.
 
-## Why This Matters
+## Why this matters
 
-Most agent implementations fail not from too little engineering, but from too much. They constrain. They prescribe. They second-guess the very intelligence they're trying to leverage.
+Many agents fail from too much code, not too little. They box the model in. They spell out each step. They doubt the very skill they want to use.
 
-Consider: The model has been trained on millions of examples of problem-solving. It has seen how experts approach complex tasks, how tools are used, how plans are formed and revised. This knowledge is already there, encoded in billions of parameters.
+Your job is not to teach the model to think. Your job is to give it a way to act.
 
-Your job is not to teach it how to think. Your job is to give it the means to act.
+## The three parts
 
-## The Three Elements
+### 1. Tools
 
-### 1. Capabilities (Tools)
+Tools answer one question: what can the agent do?
 
-Capabilities answer: **What can the agent DO?**
+Tools are the model's hands. With no tools, the model can only talk. With tools, it can change things.
 
-They are the hands of the model - its ability to affect the world. Without capabilities, the model can only speak. With them, it can act.
+**How to design them**: make each tool small, clear and well named. The model must know what a tool does. It does not need to be told the order to use them in.
 
-**The design principle**: Each capability should be atomic, clear, and well-described. The model needs to understand what each capability does, but not how to use them in sequence - it will figure that out.
+**A common mistake**: too many tools. The model gets lost or picks the wrong one. Start with three to five. Add more only when the agent keeps failing for lack of one.
 
-**Common mistake**: Too many capabilities. The model gets confused, starts using the wrong ones, or paralyzed by choice. Start with 3-5. Add more only when the model consistently fails to accomplish tasks because a capability is missing.
+### 2. Knowledge
 
-### 2. Knowledge (Skills)
+Knowledge answers a second question: what does the agent know?
 
-Knowledge answers: **What does the agent KNOW?**
+This is know-how for one field. A support agent needs the company rules. A research agent needs to know how to check a source. A writing agent needs the style guide.
 
-This is domain expertise - the specialized understanding that turns a general assistant into a domain expert. A customer service agent needs to know company policies. A research agent needs to know methodology. A creative agent needs to know style guidelines.
+**How to design it**: load it when the task needs it, not up front. The model does not need to know it all at once. Show it a little at a time, and the chat keeps room for what counts.
 
-**The design principle**: Inject knowledge on-demand, not upfront. The model doesn't need to know everything at once - only what's relevant to the current task. Progressive disclosure preserves context for what matters.
+**A common mistake**: putting all the know-how in the system prompt. It wastes room, it mixes up the model, and each turn costs more.
 
-**Common mistake**: Front-loading all possible knowledge into the system prompt. This wastes context, confuses the model, and makes every interaction expensive. Instead, make knowledge available but not mandatory.
+### 3. Context
 
-### 3. Context (The Conversation)
+Context is the memory of the chat. It holds what was said, what was tried and what was learned.
 
-Context is the memory of the interaction - what has been said, what has been tried, what has been learned. It's the thread that connects individual actions into coherent behavior.
+**How to design it**: guard it. Send noisy side jobs elsewhere. Cut tool output that is too long. Sum up the chat when it grows.
 
-**The design principle**: Context is precious. Protect it. Isolate subtasks that generate noise. Truncate outputs that exceed usefulness. Summarize when history grows long.
+**A common mistake**: letting the chat grow with no limit. It fills with failed tries and long output. In the end the model cannot find what matters.
 
-**Common mistake**: Letting context grow unbounded, filling it with exploration details, failed attempts, and verbose tool outputs. Eventually the model can't find the signal in the noise.
+## The pattern under every agent
 
-## The Universal Pattern
-
-Every effective agent - regardless of domain, framework, or implementation - follows the same pattern:
+Every good agent runs the same loop, in any field.
 
 ```
 LOOP:
-  Model sees: conversation history + available capabilities
-  Model decides: act or respond
-  If act: capability executed, result added to context, loop continues
-  If respond: answer returned, loop ends
+  the model sees the chat and the tools
+  it asks for a tool, or it answers
+  tool:   your code runs it, adds the result, and loops
+  answer: the loop ends
 ```
 
-This is not a simplification. This is the actual architecture. Everything else is optimization.
+This is the real design, not a sketch of it. The rest makes it faster or safer.
 
-## Designing for Agency
+## Design for the model
 
-### Trust the Model
+### Trust the model
 
-The most important principle: **trust the model**.
+This is the most important rule. Trust the model.
 
-Don't try to anticipate every edge case. Don't build elaborate decision trees. Don't pre-specify the workflow.
+Do not try to plan for every odd case. Do not build big decision trees. Do not fix the order of steps.
 
-The model is better at reasoning than any rule system you could write. Your conditional logic will fail on edge cases. The model will reason through them.
+Your if-else rules will miss odd cases. The model can think its way through them.
 
-**Give the model capabilities and knowledge. Let it figure out how to use them.**
+### Limits help
 
-### Constraints Enable
+Limits do not hold an agent back. They keep it on track.
 
-This seems paradoxical, but constraints don't limit agents - they focus them.
+A to-do list that allows one task in progress keeps it on one thing. A child agent that can only read cannot break files. A limit of 100 words makes it get to the point.
 
-A todo list with "only one task in progress" forces sequential focus. A subagent with "read-only access" prevents accidental modifications. A response with "under 100 words" demands clarity.
+Good limits keep the model from getting lost. They do not tell it each move.
 
-The best constraints are those that prevent the model from getting lost, not those that micromanage its approach.
+### Grow it step by step
 
-### Progressive Complexity
-
-Never build everything upfront.
+Do not build it all at once.
 
 ```
-Level 0: Model + one capability
-Level 1: Model + 3-5 capabilities
-Level 2: Model + capabilities + planning
-Level 3: Model + capabilities + planning + subagents
-Level 4: Model + capabilities + planning + subagents + skills
+Level 0: model + one tool
+Level 1: model + 3 to 5 tools
+Level 2: model + tools + a to-do list
+Level 3: model + tools + to-do list + child agents
+Level 4: model + tools + to-do list + child agents + skills
 ```
 
-Start at the lowest level that might work. Move up only when real usage reveals the need. Most agents never need to go beyond Level 2.
+Start at the lowest level that might work. Move up when real use shows the need. Many agents stop at level 2.
 
-## The Agent Mindset
-
-Building agents requires a shift in thinking:
+## A new way to think
 
 **From**: "How do I make the system do X?"
-**To**: "How do I enable the model to do X?"
+**To**: "How do I let the model do X?"
 
 **From**: "What should happen when the user says Y?"
-**To**: "What capabilities would help address Y?"
+**To**: "Which tools would help with Y?"
 
-**From**: "What's the workflow for this task?"
-**To**: "What does the model need to figure out the workflow?"
+**From**: "What are the steps for this task?"
+**To**: "What does the model need to find the steps?"
 
-The best agent code is almost boring. Simple loops. Clear capability definitions. Clean context management. The magic isn't in the code - it's in the model.
+Good agent code looks dull. It is a short loop, clear tools and a clean chat. The smart part is the model.
 
-## Philosophical Foundations
+## In short
 
-### The Model as Emergent Agent
+The agent is the model. The code is the loop.
 
-Language models trained on human text have learned not just language, but patterns of thought. They've absorbed how humans approach problems, use tools, and accomplish goals. This is emergent agency - not programmed, but learned.
-
-When you give a model capabilities, you're not teaching it to be an agent. You're giving it permission to express the agency it already has.
-
-### The Loop as Liberation
-
-The agent loop is deceptively simple: get response, check for tool use, execute, repeat. But this simplicity is its power.
-
-The loop doesn't constrain the model to particular sequences. It doesn't enforce specific workflows. It simply says: "You have capabilities. Use them as you see fit. I'll execute what you request and show you the results."
-
-This is liberation, not limitation.
-
-### Capabilities as Expression
-
-Each capability you provide is a form of expression for the model. "Read file" lets it see. "Write file" lets it create. "Search" lets it explore. "Send message" lets it communicate.
-
-The art of agent design is choosing which forms of expression to enable. Too few, and the model is mute. Too many, and it speaks in tongues.
-
-## Conclusion
-
-The agent is the model. The code is just the loop. Your job is to get out of the way.
-
-Give the model clear capabilities. Make knowledge available when needed. Protect the context from noise. Trust the model to figure out the rest.
-
-That's it. That's the philosophy.
-
-Everything else is refinement.
+Give it clear tools. Load know-how when it is needed. Keep the chat clean. Then trust the model with the rest.

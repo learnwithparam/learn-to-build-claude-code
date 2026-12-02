@@ -1,125 +1,123 @@
 ---
 name: code-review
-description: Perform thorough code reviews with security, performance, and maintainability analysis. Use when user asks to review code, check for bugs, or audit a codebase.
+description: Review code for bugs, security holes, slow paths and code that is hard to change. Use it when the user asks for a code review, a bug hunt or an audit.
 ---
 
-# Code Review Skill
+# Code review
 
-You now have expertise in conducting comprehensive code reviews. Follow this structured approach:
+Use this checklist to review code. Go through the five parts in order. Then write the review in the format below.
 
-## Review Checklist
+## The checklist
 
-### 1. Security (Critical)
+### 1. Security (most important)
 
-Check for:
-- [ ] **Injection vulnerabilities**: SQL, command, XSS, template injection
-- [ ] **Authentication issues**: Hardcoded credentials, weak auth
-- [ ] **Authorization flaws**: Missing access controls, IDOR
-- [ ] **Data exposure**: Sensitive data in logs, error messages
-- [ ] **Cryptography**: Weak algorithms, improper key management
-- [ ] **Dependencies**: Known vulnerabilities (check with `npm audit`, `pip-audit`)
+Look for:
+- [ ] **Injection**: user input that ends up in SQL, a shell command, HTML or a template.
+- [ ] **Login**: passwords or keys written in the code, or weak login checks.
+- [ ] **Access**: a user who can reach data that is not theirs.
+- [ ] **Leaks**: secret data in logs or error messages.
+- [ ] **Crypto**: weak or home-made code for secrets and keys.
+- [ ] **Packages**: known holes in the packages the code uses.
 
 ```bash
-# Quick security scans
 npm audit                    # Node.js
 pip-audit                    # Python
 cargo audit                  # Rust
-grep -r "password\|secret\|api_key" --include="*.py" --include="*.js"
+grep -rn "password\|secret\|api_key" --include="*.py" --include="*.js" .
 ```
 
-### 2. Correctness
+### 2. Does it work?
 
-Check for:
-- [ ] **Logic errors**: Off-by-one, null handling, edge cases
-- [ ] **Race conditions**: Concurrent access without synchronization
-- [ ] **Resource leaks**: Unclosed files, connections, memory
-- [ ] **Error handling**: Swallowed exceptions, missing error paths
-- [ ] **Type safety**: Implicit conversions, any types
+Look for:
+- [ ] **Logic**: off by one, a missing null check, an edge case left out.
+- [ ] **Races**: two threads that change the same thing with no lock.
+- [ ] **Leaks**: files or links that are never closed.
+- [ ] **Errors**: errors that are caught and then ignored.
+- [ ] **Types**: a value that turns into the wrong type with no warning.
 
-### 3. Performance
+### 3. Speed
 
-Check for:
-- [ ] **N+1 queries**: Database calls in loops
-- [ ] **Memory issues**: Large allocations, retained references
-- [ ] **Blocking operations**: Sync I/O in async code
-- [ ] **Inefficient algorithms**: O(n^2) when O(n) possible
-- [ ] **Missing caching**: Repeated expensive computations
+Look for:
+- [ ] **Queries in a loop**: one database call per item.
+- [ ] **Memory**: big objects that are kept for no reason.
+- [ ] **Blocking**: slow file or network work inside async code.
+- [ ] **Slow steps**: a loop in a loop where one pass would do.
+- [ ] **Repeated work**: the same slow result worked out again and again.
 
-### 4. Maintainability
+### 4. Is it easy to change?
 
-Check for:
-- [ ] **Naming**: Clear, consistent, descriptive
-- [ ] **Complexity**: Functions > 50 lines, deep nesting > 3 levels
-- [ ] **Duplication**: Copy-pasted code blocks
-- [ ] **Dead code**: Unused imports, unreachable branches
-- [ ] **Comments**: Outdated, redundant, or missing where needed
+Look for:
+- [ ] **Names**: clear and the same style all through.
+- [ ] **Size**: long functions, or `if` blocks nested deep.
+- [ ] **Copies**: the same block pasted in more than one place.
+- [ ] **Dead code**: imports or branches that never run.
+- [ ] **Comments**: out of date, or missing where the code is hard to follow.
 
-### 5. Testing
+### 5. Tests
 
-Check for:
-- [ ] **Coverage**: Critical paths tested
-- [ ] **Edge cases**: Null, empty, boundary values
-- [ ] **Mocking**: External dependencies isolated
-- [ ] **Assertions**: Meaningful, specific checks
+Look for:
+- [ ] **Main paths**: the key paths have tests.
+- [ ] **Edge cases**: empty, null and limit values.
+- [ ] **Fakes**: outside services are swapped for fakes.
+- [ ] **Checks**: each test checks something clear.
 
-## Review Output Format
+## How to write the review
 
 ```markdown
-## Code Review: [file/component name]
+## Code review: [file or part]
 
 ### Summary
-[1-2 sentence overview]
+[One or two sentences]
 
-### Critical Issues
-1. **[Issue]** (line X): [Description]
-   - Impact: [What could go wrong]
-   - Fix: [Suggested solution]
+### Must fix
+1. **[Issue]** (line X): [what is wrong]
+   - Impact: [what could go wrong]
+   - Fix: [how to fix it]
 
-### Improvements
-1. **[Suggestion]** (line X): [Description]
+### Could be better
+1. **[Idea]** (line X): [what to change]
 
-### Positive Notes
-- [What was done well]
+### Done well
+- [what is good]
 
 ### Verdict
 [ ] Ready to merge
-[ ] Needs minor changes
-[ ] Needs major revision
+[ ] Needs small changes
+[ ] Needs big changes
 ```
 
-## Common Patterns to Flag
+## Patterns to flag
 
 ### Python
+
 ```python
 # Bad: SQL injection
 cursor.execute(f"SELECT * FROM users WHERE id = {user_id}")
 # Good:
 cursor.execute("SELECT * FROM users WHERE id = ?", (user_id,))
 
-# Bad: Command injection
+# Bad: shell injection
 os.system(f"ls {user_input}")
 # Good:
 subprocess.run(["ls", user_input], check=True)
 
-# Bad: Mutable default argument
-def append(item, lst=[]):  # Bug: shared mutable default
+# Bad: the default list is shared by every call
+def append(item, items=[]):
+    ...
 # Good:
-def append(item, lst=None):
-    lst = lst or []
+def append(item, items=None):
+    if items is None:
+        items = []
 ```
 
-### JavaScript/TypeScript
+### JavaScript and TypeScript
+
 ```javascript
-// Bad: Prototype pollution
-Object.assign(target, userInput)
-// Good:
-Object.assign(target, sanitize(userInput))
-
-// Bad: eval usage
+// Bad: eval runs any code the user sends
 eval(userCode)
-// Good: Never use eval with user input
+// Good: never pass user input to eval
 
-// Bad: Callback hell
+// Bad: callbacks nested deep
 getData(x => process(x, y => save(y, z => done(z))))
 // Good:
 const data = await getData();
@@ -127,31 +125,23 @@ const processed = await process(data);
 await save(processed);
 ```
 
-## Review Commands
+## Handy commands
 
 ```bash
-# Show recent changes
 git diff HEAD~5 --stat
 git log --oneline -10
-
-# Find potential issues
 grep -rn "TODO\|FIXME\|HACK\|XXX" .
-grep -rn "password\|secret\|token" . --include="*.py"
-
-# Check complexity (Python)
 pip install radon && radon cc . -a
-
-# Check dependencies
-npm outdated  # Node
-pip list --outdated  # Python
+npm outdated
+pip list --outdated
 ```
 
-## Review Workflow
+## Steps
 
-1. **Understand context**: Read PR description, linked issues
-2. **Run the code**: Build, test, run locally if possible
-3. **Read top-down**: Start with main entry points
-4. **Check tests**: Are changes tested? Do tests pass?
-5. **Security scan**: Run automated tools
-6. **Manual review**: Use checklist above
-7. **Write feedback**: Be specific, suggest fixes, be kind
+1. **Learn the goal**: read the pull request and the issues it links.
+2. **Run it**: build it, run the tests, and try it if you can.
+3. **Read from the top**: start where the program starts.
+4. **Check the tests**: are the changes tested, and do the tests pass?
+5. **Scan it**: run the tools above.
+6. **Read it closely**: go through the checklist.
+7. **Write it up**: be clear, give a fix, and be kind.
