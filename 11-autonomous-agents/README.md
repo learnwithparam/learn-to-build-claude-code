@@ -1,70 +1,59 @@
-# 11: Autonomous Agents — WORK/IDLE Lifecycle + Auto-Claim
+# 11: Autonomous agents
 
-> **Key Insight**: The agent finds work itself.
+> Key idea: a good teammate does not wait to be told. When it runs out of work, it looks for more.
 
-## What You'll Learn
+## What you will learn
+- The WORK and IDLE cycle. A teammate works, then waits, then works again.
+- How a teammate scans the task board for open tasks.
+- How a lock and an owner check stop two teammates taking the same task.
+- How a short name tag, the identity block, reminds a teammate who it is.
 
-- **WORK/IDLE lifecycle** — teammates alternate between active work and polling
-- **Task board scanning** — finding unclaimed, unblocked tasks automatically
-- **Auto-claiming** — teammates pick up work without being told
-- **Identity re-injection** — preserving agent identity after context compression
+## Before you start
+- You ran `make setup` and put your key in `.env`.
+- You did [10: Team protocols](../10-team-protocols/README.md). This module keeps its inbox and its two protocols.
+- You know the task board from [07: Task system](../07-task-system/README.md).
 
-## Prerequisites
-
-- Completed [10: Team Protocols](../10-team-protocols/README.md)
-- Understand shutdown and plan approval protocols
-
-## How to Run
+## Run it
 
 ```bash
 make 11-autonomous-agents
-# or
-uv run python 11-autonomous-agents/agent.py
-
-# Check team/tasks status
-# Type /team, /inbox, or /tasks in the REPL
 ```
 
-## What's New vs Module 10
+Expect: `11 autonomous agents in <your folder>. Type /team, /inbox or /tasks to look around. Type q to quit.`
 
-| Feature | 10 (Team Protocols) | 11 (Autonomous Agents) |
-|---------|---------------------|----------------------|
-| Task assignment | Lead assigns work | Teammates find work themselves |
-| Idle behavior | Teammate stops | Polls for new tasks every 5s |
-| Identity | Set once at spawn | Re-injected after compression |
-| Lifecycle | spawn → work → idle | spawn → work → idle → work → ... |
+Then ask the lead for some tasks and one teammate.
 
-## Key Concept: Autonomous Lifecycle
-
+```text
+11 >> make two tasks on the board, then spawn alice as a coder to do them
 ```
-+-------+
-| spawn |
-+---+---+
-    |
-    v
-+-------+  tool_use    +-------+
-| WORK  | <----------- |  LLM  |
-+---+---+              +-------+
-    |
-    | no more tool calls
-    v
-+--------+
-| IDLE   | poll every 5s for up to 60s
-+---+----+
-    |
-    +---> check inbox → message? → resume WORK
-    |
-    +---> scan .tasks/ → unclaimed? → claim → resume WORK
-    |
-    +---> timeout (60s) → shutdown
+
+Expect: yellow `>` lines from the lead, then `[alice]` lines as she claims tasks and works on them.
+
+Type `/tasks` to see who owns what. Type `/team` to see if alice is working, idle or shut down.
+
+## What to watch
+1. Alice is never told which task to do. She finds it on the board.
+2. When alice has nothing to do, she goes idle. She checks her inbox and the board every 5 seconds.
+3. After 60 idle seconds with no work, she shuts down. A teammate cannot wait forever.
+4. Each work phase has at most 50 model rounds, so a teammate cannot loop forever either.
+
+## The idea in one picture
+
+```text
+spawn -> WORK -> IDLE -> new mail or open task? -> WORK
+                  |
+                  +-> 60 seconds and nothing -> shutdown
 ```
 
 ## Files
+| File | What it holds |
+| --- | --- |
+| [agent.py](./agent.py) | The lead, the teammates, the WORK and IDLE cycle and the claim lock |
+| [GUIDE.md](./GUIDE.md) | A slower walk through the code |
+| [EXERCISES.md](./EXERCISES.md) | Four things to try |
 
-| File | Lines | Description |
-|------|-------|-------------|
-| [`agent.py`](./agent.py) | ~580 | Autonomous teammates with idle polling and auto-claim |
+## Where to go next
+Next: [12: Worktree isolation](../12-worktree-isolation/README.md).
 
-## Next Module
-
-Ready for the final module? → [12: Worktree Isolation](../12-worktree-isolation/README.md)
+### In the real Claude Code
+Claude Code can start subagents. Each one has its own context window and its own system prompt. You can define your own in `.claude/agents/` as Markdown files. Its Bash tool can also run a long command in the background and check on it later. Read the [Claude Code docs](https://code.claude.com/docs) to see what it offers for work that runs side by side.

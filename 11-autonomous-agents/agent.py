@@ -1,19 +1,11 @@
-#!/usr/bin/env python3
-"""
-11: Autonomous Agents — WORK/IDLE Lifecycle + Auto-Claim
+"""11: Autonomous agents. Teammates go idle, watch the task board and claim work on their own.
 
-Idle cycle with task board polling, auto-claiming unclaimed tasks, and
-identity re-injection after context compression.
-
-Teammates now find work themselves instead of waiting for instructions.
-The WORK/IDLE lifecycle lets them poll for new tasks during idle periods.
-
-Usage:
+Run it:
     uv run python 11-autonomous-agents/agent.py
+    uv run python 11-autonomous-agents/agent.py "make two tasks, then spawn alice to do them"
 """
 
 import json
-import os
 import subprocess
 import sys
 import threading
@@ -21,110 +13,97 @@ import time
 import uuid
 from pathlib import Path
 
-from dotenv import load_dotenv
-from litellm import completion
-
-load_dotenv(override=True)
-os.environ.setdefault("LITELLM_LOG", "ERROR")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import llm  # noqa: E402
 
 WORKDIR = Path.cwd()
-MODEL = os.getenv("MODEL_ID", "anthropic/claude-sonnet-4-20250514")
 TEAM_DIR = WORKDIR / ".team"
 INBOX_DIR = TEAM_DIR / "inbox"
 TASKS_DIR = WORKDIR / ".tasks"
 
 POLL_INTERVAL = 5
 IDLE_TIMEOUT = 60
+MAX_WORK_ROUNDS = 50
 
-SYSTEM = f"You are a team lead at {WORKDIR}. Teammates are autonomous -- they find work themselves."
+TASK_FORMAT = (
+    '{"id": 1, "subject": "...", "description": "...", "status": "pending", '
+    '"owner": "", "blockedBy": []}'
+)
+SYSTEM = (
+    f"You are a team lead in {WORKDIR}. Teammates are autonomous: they find work themselves. "
+    f"The task board is the .tasks folder. Each task is a file .tasks/task_<id>.json "
+    f"like {TASK_FORMAT}. Make tasks with write_file, then spawn teammates. Be brief."
+)
 
-VALID_MSG_TYPES = {
-    "message",
-    "broadcast",
-    "shutdown_request",
-    "shutdown_response",
-    "plan_approval_response",
-}
+VALID_MSG_TYPES = ["message", "broadcast", "shutdown_request", "shutdown_response", "plan_approval_response"]
 
-# -- Request trackers --
 shutdown_requests = {}
 plan_requests = {}
 _tracker_lock = threading.Lock()
 _claim_lock = threading.Lock()
 
 
-# -- MessageBus: JSONL inbox per teammate --
 class MessageBus:
+    """One JSONL inbox file per teammate. Reading an inbox empties it."""
+
     def __init__(self, inbox_dir: Path):
         self.dir = inbox_dir
         self.dir.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()
 
-    def send(self, sender: str, to: str, content: str,
-             msg_type: str = "message", extra: dict = None) -> str:
+    def send(self, sender: str, to: str, content: str, msg_type: str = "message", extra: dict = None) -> str:
         if msg_type not in VALID_MSG_TYPES:
-            return f"Error: Invalid type '{msg_type}'. Valid: {VALID_MSG_TYPES}"
-        msg = {
-            "type": msg_type,
-            "from": sender,
-            "content": content,
-            "timestamp": time.time(),
-        }
-        if extra:
-            msg.update(extra)
-        inbox_path = self.dir / f"{to}.jsonl"
-        with open(inbox_path, "a") as f:
-            f.write(json.dumps(msg) + "\n")
+            return f"Error: unknown type '{msg_type}'. Use one of {VALID_MSG_TYPES}"
+        msg = {"type": msg_type, "from": sender, "content": content, "timestamp": time.time(), **(extra or {})}
+        with self.lock, open(self.dir / f"{to}.jsonl", "a") as inbox:
+            inbox.write(json.dumps(msg) + "\n")
         return f"Sent {msg_type} to {to}"
 
     def read_inbox(self, name: str) -> list:
-        inbox_path = self.dir / f"{name}.jsonl"
-        if not inbox_path.exists():
-            return []
-        messages = []
-        for line in inbox_path.read_text().strip().splitlines():
-            if line:
-                messages.append(json.loads(line))
-        inbox_path.write_text("")
-        return messages
+        path = self.dir / f"{name}.jsonl"
+        with self.lock:
+            if not path.exists():
+                return []
+            lines = path.read_text().splitlines()
+            path.write_text("")
+        return [json.loads(line) for line in lines if line]
 
     def broadcast(self, sender: str, content: str, teammates: list) -> str:
-        count = 0
-        for name in teammates:
-            if name != sender:
-                self.send(sender, name, content, "broadcast")
-                count += 1
-        return f"Broadcast to {count} teammates"
+        others = [name for name in teammates if name != sender]
+        for name in others:
+            self.send(sender, name, content, "broadcast")
+        return f"Broadcast to {len(others)} teammates"
 
 
 BUS = MessageBus(INBOX_DIR)
 
 
-# -- Task board scanning --
 def scan_unclaimed_tasks() -> list:
+    """Tasks that are pending, have no owner and wait on nothing."""
     TASKS_DIR.mkdir(exist_ok=True)
     unclaimed = []
-    for f in sorted(TASKS_DIR.glob("task_*.json")):
-        task = json.loads(f.read_text())
-        if (task.get("status") == "pending"
-                and not task.get("owner")
-                and not task.get("blockedBy")):
+    for path in sorted(TASKS_DIR.glob("task_*.json")):
+        task = json.loads(path.read_text())
+        if task.get("status") == "pending" and not task.get("owner") and not task.get("blockedBy"):
             unclaimed.append(task)
     return unclaimed
 
 
 def claim_task(task_id: int, owner: str) -> str:
+    """Take a task. The lock and the owner check stop two teammates taking the same one."""
     with _claim_lock:
         path = TASKS_DIR / f"task_{task_id}.json"
         if not path.exists():
-            return f"Error: Task {task_id} not found"
+            return f"Error: task {task_id} not found"
         task = json.loads(path.read_text())
+        if task.get("owner") and task["owner"] != owner:
+            return f"Error: task {task_id} is already owned by {task['owner']}"
         task["owner"] = owner
         task["status"] = "in_progress"
         path.write_text(json.dumps(task, indent=2))
     return f"Claimed task #{task_id} for {owner}"
 
 
-# -- Identity re-injection after compression --
 def make_identity_block(name: str, role: str, team_name: str) -> dict:
     return {
         "role": "user",
@@ -132,18 +111,41 @@ def make_identity_block(name: str, role: str, team_name: str) -> dict:
     }
 
 
-def _to_openai_tool(name: str, description: str, parameters: dict) -> dict:
-    return {
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": description,
-            "parameters": parameters,
-        },
-    }
+def optional(spec: dict, *names: str) -> dict:
+    """Let the model leave out some parameters of a tool."""
+    parameters = spec["function"]["parameters"]
+    parameters["required"] = [p for p in parameters["required"] if p not in names]
+    return spec
 
 
-# -- Autonomous TeammateManager --
+STRING = {"type": "string"}
+INTEGER = {"type": "integer"}
+BOOLEAN = {"type": "boolean"}
+MSG_TYPE = {"type": "string", "enum": VALID_MSG_TYPES}
+
+BASE_TOOLS = [
+    llm.tool("bash", "Run a shell command.", command=STRING),
+    optional(llm.tool("read_file", "Read a file.", path=STRING, limit=INTEGER), "limit"),
+    llm.tool("write_file", "Write text to a file.", path=STRING, content=STRING),
+    llm.tool("edit_file", "Replace exact text in a file.", path=STRING, old_text=STRING, new_text=STRING),
+]
+
+TEAMMATE_TOOLS = BASE_TOOLS + [
+    optional(
+        llm.tool("send_message", "Send a message to a teammate.", to=STRING, content=STRING, msg_type=MSG_TYPE),
+        "msg_type",
+    ),
+    llm.tool("read_inbox", "Read and empty your inbox."),
+    optional(
+        llm.tool("shutdown_response", "Answer a shutdown request.", request_id=STRING, approve=BOOLEAN, reason=STRING),
+        "reason",
+    ),
+    llm.tool("plan_approval", "Send a plan to the lead for approval.", plan=STRING),
+    llm.tool("idle", "Say you have no more work. You will wait and pick up new tasks."),
+    llm.tool("claim_task", "Claim a task from the board by id.", task_id=INTEGER),
+]
+
+
 class TeammateManager:
     def __init__(self, team_dir: Path):
         self.dir = team_dir
@@ -151,204 +153,142 @@ class TeammateManager:
         self.config_path = self.dir / "config.json"
         self.config = self._load_config()
         self.threads = {}
+        self.lock = threading.Lock()
 
     def _load_config(self) -> dict:
         if self.config_path.exists():
             return json.loads(self.config_path.read_text())
         return {"team_name": "default", "members": []}
 
-    def _save_config(self):
-        self.config_path.write_text(json.dumps(self.config, indent=2))
+    def _find_member(self, name: str) -> dict | None:
+        return next((m for m in self.config["members"] if m["name"] == name), None)
 
-    def _find_member(self, name: str) -> dict:
-        for m in self.config["members"]:
-            if m["name"] == name:
-                return m
-        return None
-
-    def _set_status(self, name: str, status: str):
-        member = self._find_member(name)
-        if member:
-            member["status"] = status
-            self._save_config()
+    def _set_status(self, name: str, status: str) -> None:
+        with self.lock:
+            member = self._find_member(name)
+            if member:
+                member["status"] = status
+                self.config_path.write_text(json.dumps(self.config, indent=2))
 
     def spawn(self, name: str, role: str, prompt: str) -> str:
-        member = self._find_member(name)
-        if member:
-            if member["status"] not in ("idle", "shutdown"):
-                return f"Error: '{name}' is currently {member['status']}"
-            member["status"] = "working"
-            member["role"] = role
-        else:
-            member = {"name": name, "role": role, "status": "working"}
-            self.config["members"].append(member)
-        self._save_config()
-        thread = threading.Thread(
-            target=self._loop,
-            args=(name, role, prompt),
-            daemon=True,
-        )
+        running = self.threads.get(name)
+        if running and running.is_alive():
+            return f"Error: '{name}' is already running"
+        with self.lock:
+            member = self._find_member(name)
+            if member is None:
+                member = {"name": name}
+                self.config["members"].append(member)
+            member.update(role=role, status="working")
+            self.config_path.write_text(json.dumps(self.config, indent=2))
+        thread = threading.Thread(target=self._loop, args=(name, role, prompt), daemon=True)
         self.threads[name] = thread
         thread.start()
         return f"Spawned '{name}' (role: {role})"
 
-    def _loop(self, name: str, role: str, prompt: str):
+    def _loop(self, name: str, role: str, prompt: str) -> None:
         team_name = self.config["team_name"]
-        sys_prompt = (
-            f"You are '{name}', role: {role}, team: {team_name}, at {WORKDIR}. "
-            f"Use idle tool when you have no more work. You will auto-claim new tasks."
+        system = (
+            f"You are '{name}', role: {role}, team: {team_name}, in {WORKDIR}. "
+            "Call idle when you have no more work. You will pick up new tasks on your own."
         )
-        messages = [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": prompt},
-        ]
-        tools = self._teammate_tools()
-
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
         while True:
-            # -- WORK PHASE: standard agent loop --
-            for _ in range(50):
-                inbox = BUS.read_inbox(name)
-                for msg in inbox:
-                    if msg.get("type") == "shutdown_request":
-                        self._set_status(name, "shutdown")
-                        return
-                    messages.append({"role": "user", "content": json.dumps(msg)})
-                try:
-                    response = completion(
-                        model=MODEL,
-                        messages=messages,
-                        tools=tools,
-                        max_tokens=8000,
-                    )
-                except Exception:
-                    self._set_status(name, "idle")
-                    return
-                message = response.choices[0].message
-                messages.append(message.model_dump(exclude_unset=True))
-                if not message.tool_calls:
-                    break
-                idle_requested = False
-                for tc in message.tool_calls:
-                    tool_name = tc.function.name
-                    args = json.loads(tc.function.arguments)
-                    if tool_name == "idle":
-                        idle_requested = True
-                        output = "Entering idle phase. Will poll for new tasks."
-                    else:
-                        output = self._exec(name, tool_name, args)
-                    print(f"  [{name}] {tool_name}: {str(output)[:120]}")
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "name": tool_name,
-                        "content": str(output),
-                    })
-                if idle_requested:
-                    break
-
-            # -- IDLE PHASE: poll for inbox messages and unclaimed tasks --
+            if self._work(name, messages) == "shutdown":
+                break
             self._set_status(name, "idle")
-            resume = False
-            polls = IDLE_TIMEOUT // max(POLL_INTERVAL, 1)
-            for _ in range(polls):
-                time.sleep(POLL_INTERVAL)
-                inbox = BUS.read_inbox(name)
-                if inbox:
-                    for msg in inbox:
-                        if msg.get("type") == "shutdown_request":
-                            self._set_status(name, "shutdown")
-                            return
-                        messages.append({"role": "user", "content": json.dumps(msg)})
-                    resume = True
-                    break
-                unclaimed = scan_unclaimed_tasks()
-                if unclaimed:
-                    task = unclaimed[0]
-                    claim_task(task["id"], name)
-                    task_prompt = (
-                        f"<auto-claimed>Task #{task['id']}: {task['subject']}\n"
-                        f"{task.get('description', '')}</auto-claimed>"
-                    )
+            if self._idle(name, role, team_name, messages) == "shutdown":
+                break
+            self._set_status(name, "working")
+        self._set_status(name, "shutdown")
+
+    def _work(self, name: str, messages: list) -> str:
+        """WORK phase: the agent loop, until the model stops, calls idle or runs out of rounds."""
+        for _ in range(MAX_WORK_ROUNDS):
+            if self._take_inbox(name, messages) == "shutdown":
+                return "shutdown"
+            try:
+                reply = llm.chat(messages=messages, tools=TEAMMATE_TOOLS)
+            except Exception as error:
+                print(f"  [{name}] stopped: {error}")
+                return "shutdown"
+            messages.append(reply.message)
+            if not reply.tool_calls:
+                return "idle"
+            for call in reply.tool_calls:
+                output = self._exec(name, call.name, call.args)
+                print(f"  [{name}] {call.name}: {output[:120]}")
+                messages.append(llm.tool_result(call, output))
+            if any(call.name == "idle" for call in reply.tool_calls):
+                return "idle"
+        return "idle"
+
+    def _idle(self, name: str, role: str, team_name: str, messages: list) -> str:
+        """IDLE phase: poll the inbox and the board. Give up after IDLE_TIMEOUT seconds."""
+        for _ in range(max(1, int(IDLE_TIMEOUT / POLL_INTERVAL))):
+            time.sleep(POLL_INTERVAL)
+            news = self._take_inbox(name, messages)
+            if news:
+                return news
+            for task in scan_unclaimed_tasks():
+                if claim_task(task["id"], name).startswith("Claimed"):
                     if len(messages) <= 4:
                         messages.insert(1, make_identity_block(name, role, team_name))
                         messages.insert(2, {"role": "assistant", "content": f"I am {name}. Continuing."})
-                    messages.append({"role": "user", "content": task_prompt})
-                    messages.append({"role": "assistant", "content": f"Claimed task #{task['id']}. Working on it."})
-                    resume = True
-                    break
+                    messages.append({
+                        "role": "user",
+                        "content": f"<auto-claimed>Task #{task['id']}: {task['subject']}\n"
+                        f"{task.get('description', '')}</auto-claimed>",
+                    })
+                    print(f"  [{name}] auto-claimed task #{task['id']}")
+                    return "work"
+        print(f"  [{name}] idle for {IDLE_TIMEOUT}s, shutting down")
+        return "shutdown"
 
-            if not resume:
-                self._set_status(name, "shutdown")
-                return
-            self._set_status(name, "working")
+    def _take_inbox(self, name: str, messages: list) -> str:
+        """Move new mail into the chat. Returns "shutdown", "work" or "" for no mail."""
+        inbox = BUS.read_inbox(name)
+        for msg in inbox:
+            if msg.get("type") == "shutdown_request":
+                return "shutdown"
+            messages.append({"role": "user", "content": json.dumps(msg)})
+        return "work" if inbox else ""
 
     def _exec(self, sender: str, tool_name: str, args: dict) -> str:
-        if tool_name == "bash":
-            return _run_bash(args["command"])
-        if tool_name == "read_file":
-            return _run_read(args["path"])
-        if tool_name == "write_file":
-            return _run_write(args["path"], args["content"])
-        if tool_name == "edit_file":
-            return _run_edit(args["path"], args["old_text"], args["new_text"])
-        if tool_name == "send_message":
-            return BUS.send(sender, args["to"], args["content"], args.get("msg_type", "message"))
-        if tool_name == "read_inbox":
-            return json.dumps(BUS.read_inbox(sender), indent=2)
-        if tool_name == "shutdown_response":
-            req_id = args["request_id"]
-            with _tracker_lock:
-                if req_id in shutdown_requests:
-                    shutdown_requests[req_id]["status"] = "approved" if args["approve"] else "rejected"
-            BUS.send(
-                sender, "lead", args.get("reason", ""),
-                "shutdown_response", {"request_id": req_id, "approve": args["approve"]},
-            )
-            return f"Shutdown {'approved' if args['approve'] else 'rejected'}"
-        if tool_name == "plan_approval":
-            plan_text = args.get("plan", "")
-            req_id = str(uuid.uuid4())[:8]
-            with _tracker_lock:
-                plan_requests[req_id] = {"from": sender, "plan": plan_text, "status": "pending"}
-            BUS.send(
-                sender, "lead", plan_text, "plan_approval_response",
-                {"request_id": req_id, "plan": plan_text},
-            )
-            return f"Plan submitted (request_id={req_id}). Waiting for approval."
-        if tool_name == "claim_task":
-            return claim_task(args["task_id"], sender)
-        return f"Unknown tool: {tool_name}"
-
-    def _teammate_tools(self) -> list:
-        return [
-            _to_openai_tool("bash", "Run a shell command.",
-                            {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}),
-            _to_openai_tool("read_file", "Read file contents.",
-                            {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
-            _to_openai_tool("write_file", "Write content to file.",
-                            {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}),
-            _to_openai_tool("edit_file", "Replace exact text in file.",
-                            {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}),
-            _to_openai_tool("send_message", "Send message to a teammate.",
-                            {"type": "object", "properties": {"to": {"type": "string"}, "content": {"type": "string"}, "msg_type": {"type": "string", "enum": list(VALID_MSG_TYPES)}}, "required": ["to", "content"]}),
-            _to_openai_tool("read_inbox", "Read and drain your inbox.",
-                            {"type": "object", "properties": {}}),
-            _to_openai_tool("shutdown_response", "Respond to a shutdown request.",
-                            {"type": "object", "properties": {"request_id": {"type": "string"}, "approve": {"type": "boolean"}, "reason": {"type": "string"}}, "required": ["request_id", "approve"]}),
-            _to_openai_tool("plan_approval", "Submit a plan for lead approval.",
-                            {"type": "object", "properties": {"plan": {"type": "string"}}, "required": ["plan"]}),
-            _to_openai_tool("idle", "Signal that you have no more work. Enters idle polling phase.",
-                            {"type": "object", "properties": {}}),
-            _to_openai_tool("claim_task", "Claim a task from the task board by ID.",
-                            {"type": "object", "properties": {"task_id": {"type": "integer"}}, "required": ["task_id"]}),
-        ]
+        try:
+            if tool_name in BASE_HANDLERS:
+                return BASE_HANDLERS[tool_name](**args)
+            if tool_name == "send_message":
+                return BUS.send(sender, args["to"], args["content"], args.get("msg_type", "message"))
+            if tool_name == "read_inbox":
+                return json.dumps(BUS.read_inbox(sender), indent=2)
+            if tool_name == "shutdown_response":
+                approve = args["approve"]
+                with _tracker_lock:
+                    if args["request_id"] in shutdown_requests:
+                        shutdown_requests[args["request_id"]]["status"] = "approved" if approve else "rejected"
+                BUS.send(sender, "lead", args.get("reason", ""), "shutdown_response",
+                         {"request_id": args["request_id"], "approve": approve})
+                return f"Shutdown {'approved' if approve else 'rejected'}"
+            if tool_name == "plan_approval":
+                req_id = uuid.uuid4().hex[:8]
+                with _tracker_lock:
+                    plan_requests[req_id] = {"from": sender, "plan": args["plan"], "status": "pending"}
+                BUS.send(sender, "lead", args["plan"], "plan_approval_response", {"request_id": req_id})
+                return f"Plan sent (request_id={req_id}). Wait for the lead to answer."
+            if tool_name == "idle":
+                return "Going idle. You will pick up new tasks on your own."
+            if tool_name == "claim_task":
+                return claim_task(args["task_id"], sender)
+            return f"Unknown tool: {tool_name}"
+        except Exception as error:
+            return f"Error: {error}"
 
     def list_all(self) -> str:
         if not self.config["members"]:
             return "No teammates."
         lines = [f"Team: {self.config['team_name']}"]
-        for m in self.config["members"]:
-            lines.append(f"  {m['name']} ({m['role']}): {m['status']}")
+        lines += [f"  {m['name']} ({m['role']}): {m['status']}" for m in self.config["members"]]
         return "\n".join(lines)
 
     def member_names(self) -> list:
@@ -358,217 +298,162 @@ class TeammateManager:
 TEAM = TeammateManager(TEAM_DIR)
 
 
-# -- Base tool implementations --
-def _safe_path(p: str) -> Path:
+def safe_path(p: str) -> Path:
     path = (WORKDIR / p).resolve()
     if not path.is_relative_to(WORKDIR):
         raise ValueError(f"Path escapes workspace: {p}")
     return path
 
 
-def _run_bash(command: str) -> str:
-    dangerous = ["rm -rf /", "sudo", "shutdown", "reboot"]
-    if any(d in command for d in dangerous):
-        return "Error: Dangerous command blocked"
+def run_bash(command: str) -> str:
+    if any(bad in command for bad in ["rm -rf /", "sudo", "shutdown", "reboot"]):
+        return "Error: dangerous command blocked"
     try:
-        r = subprocess.run(
-            command, shell=True, cwd=WORKDIR,
-            capture_output=True, text=True, timeout=120,
-        )
-        out = (r.stdout + r.stderr).strip()
-        return out[:50000] if out else "(no output)"
+        done = subprocess.run(command, shell=True, cwd=WORKDIR, capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
-        return "Error: Timeout (120s)"
+        return "Error: the command ran for more than 120 seconds."
+    return (done.stdout + done.stderr).strip()[:50_000] or "(no output)"
 
 
-def _run_read(path: str, limit: int = None) -> str:
-    try:
-        lines = _safe_path(path).read_text().splitlines()
-        if limit and limit < len(lines):
-            lines = lines[:limit] + [f"... ({len(lines) - limit} more)"]
-        return "\n".join(lines)[:50000]
-    except Exception as e:
-        return f"Error: {e}"
+def run_read(path: str, limit: int = None) -> str:
+    lines = safe_path(path).read_text().splitlines()
+    if limit and limit < len(lines):
+        lines = lines[:limit] + [f"... ({len(lines) - limit} more lines)"]
+    return "\n".join(lines)[:50_000]
 
 
-def _run_write(path: str, content: str) -> str:
-    try:
-        fp = _safe_path(path)
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_text(content)
-        return f"Wrote {len(content)} bytes"
-    except Exception as e:
-        return f"Error: {e}"
+def run_write(path: str, content: str) -> str:
+    file = safe_path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(content)
+    return f"Wrote {len(content)} bytes to {path}"
 
 
-def _run_edit(path: str, old_text: str, new_text: str) -> str:
-    try:
-        fp = _safe_path(path)
-        c = fp.read_text()
-        if old_text not in c:
-            return f"Error: Text not found in {path}"
-        fp.write_text(c.replace(old_text, new_text, 1))
-        return f"Edited {path}"
-    except Exception as e:
-        return f"Error: {e}"
+def run_edit(path: str, old_text: str, new_text: str) -> str:
+    file = safe_path(path)
+    text = file.read_text()
+    if old_text not in text:
+        return f"Error: text not found in {path}"
+    file.write_text(text.replace(old_text, new_text, 1))
+    return f"Edited {path}"
 
 
-# -- Lead-specific protocol handlers --
+BASE_HANDLERS = {"bash": run_bash, "read_file": run_read, "write_file": run_write, "edit_file": run_edit}
+
+
 def handle_shutdown_request(teammate: str) -> str:
-    req_id = str(uuid.uuid4())[:8]
+    req_id = uuid.uuid4().hex[:8]
     with _tracker_lock:
         shutdown_requests[req_id] = {"target": teammate, "status": "pending"}
-    BUS.send(
-        "lead", teammate, "Please shut down gracefully.",
-        "shutdown_request", {"request_id": req_id},
-    )
+    BUS.send("lead", teammate, "Please shut down.", "shutdown_request", {"request_id": req_id})
     return f"Shutdown request {req_id} sent to '{teammate}'"
 
 
 def handle_plan_review(request_id: str, approve: bool, feedback: str = "") -> str:
     with _tracker_lock:
         req = plan_requests.get(request_id)
-    if not req:
-        return f"Error: Unknown plan request_id '{request_id}'"
-    with _tracker_lock:
+        if not req:
+            return f"Error: unknown plan request_id '{request_id}'"
         req["status"] = "approved" if approve else "rejected"
-    BUS.send(
-        "lead", req["from"], feedback, "plan_approval_response",
-        {"request_id": request_id, "approve": approve, "feedback": feedback},
-    )
+    BUS.send("lead", req["from"], feedback, "plan_approval_response",
+             {"request_id": request_id, "approve": approve, "feedback": feedback})
     return f"Plan {req['status']} for '{req['from']}'"
 
 
-def _check_shutdown_status(request_id: str) -> str:
+def check_shutdown_status(request_id: str) -> str:
     with _tracker_lock:
         return json.dumps(shutdown_requests.get(request_id, {"error": "not found"}))
 
 
-# -- Lead tool dispatch (14 tools) --
 TOOL_HANDLERS = {
-    "bash":              lambda **kw: _run_bash(kw["command"]),
-    "read_file":         lambda **kw: _run_read(kw["path"], kw.get("limit")),
-    "write_file":        lambda **kw: _run_write(kw["path"], kw["content"]),
-    "edit_file":         lambda **kw: _run_edit(kw["path"], kw["old_text"], kw["new_text"]),
-    "spawn_teammate":    lambda **kw: TEAM.spawn(kw["name"], kw["role"], kw["prompt"]),
-    "list_teammates":    lambda **kw: TEAM.list_all(),
-    "send_message":      lambda **kw: BUS.send("lead", kw["to"], kw["content"], kw.get("msg_type", "message")),
-    "read_inbox":        lambda **kw: json.dumps(BUS.read_inbox("lead"), indent=2),
-    "broadcast":         lambda **kw: BUS.broadcast("lead", kw["content"], TEAM.member_names()),
-    "shutdown_request":  lambda **kw: handle_shutdown_request(kw["teammate"]),
-    "shutdown_response": lambda **kw: _check_shutdown_status(kw.get("request_id", "")),
-    "plan_approval":     lambda **kw: handle_plan_review(kw["request_id"], kw["approve"], kw.get("feedback", "")),
-    "idle":              lambda **kw: "Lead does not idle.",
-    "claim_task":        lambda **kw: claim_task(kw["task_id"], "lead"),
+    **BASE_HANDLERS,
+    "spawn_teammate": TEAM.spawn,
+    "list_teammates": TEAM.list_all,
+    "send_message": lambda to, content, msg_type="message": BUS.send("lead", to, content, msg_type),
+    "read_inbox": lambda: json.dumps(BUS.read_inbox("lead"), indent=2),
+    "broadcast": lambda content: BUS.broadcast("lead", content, TEAM.member_names()),
+    "shutdown_request": handle_shutdown_request,
+    "shutdown_response": check_shutdown_status,
+    "plan_approval": handle_plan_review,
+    "idle": lambda: "The lead does not idle.",
+    "claim_task": lambda task_id: claim_task(task_id, "lead"),
 }
 
-TOOLS = [
-    _to_openai_tool("bash", "Run a shell command.",
-                    {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}),
-    _to_openai_tool("read_file", "Read file contents.",
-                    {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]}),
-    _to_openai_tool("write_file", "Write content to file.",
-                    {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}),
-    _to_openai_tool("edit_file", "Replace exact text in file.",
-                    {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}),
-    _to_openai_tool("spawn_teammate", "Spawn an autonomous teammate.",
-                    {"type": "object", "properties": {"name": {"type": "string"}, "role": {"type": "string"}, "prompt": {"type": "string"}}, "required": ["name", "role", "prompt"]}),
-    _to_openai_tool("list_teammates", "List all teammates.",
-                    {"type": "object", "properties": {}}),
-    _to_openai_tool("send_message", "Send a message to a teammate.",
-                    {"type": "object", "properties": {"to": {"type": "string"}, "content": {"type": "string"}, "msg_type": {"type": "string", "enum": list(VALID_MSG_TYPES)}}, "required": ["to", "content"]}),
-    _to_openai_tool("read_inbox", "Read and drain the lead's inbox.",
-                    {"type": "object", "properties": {}}),
-    _to_openai_tool("broadcast", "Send a message to all teammates.",
-                    {"type": "object", "properties": {"content": {"type": "string"}}, "required": ["content"]}),
-    _to_openai_tool("shutdown_request", "Request a teammate to shut down.",
-                    {"type": "object", "properties": {"teammate": {"type": "string"}}, "required": ["teammate"]}),
-    _to_openai_tool("shutdown_response", "Check shutdown request status.",
-                    {"type": "object", "properties": {"request_id": {"type": "string"}}, "required": ["request_id"]}),
-    _to_openai_tool("plan_approval", "Approve or reject a teammate's plan.",
-                    {"type": "object", "properties": {"request_id": {"type": "string"}, "approve": {"type": "boolean"}, "feedback": {"type": "string"}}, "required": ["request_id", "approve"]}),
-    _to_openai_tool("idle", "Enter idle state (for lead -- rarely used).",
-                    {"type": "object", "properties": {}}),
-    _to_openai_tool("claim_task", "Claim a task from the board by ID.",
-                    {"type": "object", "properties": {"task_id": {"type": "integer"}}, "required": ["task_id"]}),
+TOOLS = BASE_TOOLS + [
+    llm.tool("spawn_teammate", "Start an autonomous teammate.", name=STRING, role=STRING, prompt=STRING),
+    llm.tool("list_teammates", "List all teammates and their status."),
+    optional(
+        llm.tool("send_message", "Send a message to a teammate.", to=STRING, content=STRING, msg_type=MSG_TYPE),
+        "msg_type",
+    ),
+    llm.tool("read_inbox", "Read and empty the lead's inbox."),
+    llm.tool("broadcast", "Send a message to all teammates.", content=STRING),
+    llm.tool("shutdown_request", "Ask a teammate to shut down.", teammate=STRING),
+    llm.tool("shutdown_response", "Check the status of a shutdown request.", request_id=STRING),
+    optional(
+        llm.tool("plan_approval", "Approve or reject a plan.", request_id=STRING, approve=BOOLEAN, feedback=STRING),
+        "feedback",
+    ),
+    llm.tool("idle", "Enter the idle state. The lead rarely needs this."),
+    llm.tool("claim_task", "Claim a task from the board by id.", task_id=INTEGER),
 ]
 
 
-def agent_loop(messages: list):
+def agent_loop(messages: list) -> str:
     while True:
         inbox = BUS.read_inbox("lead")
         if inbox:
-            messages.append({
-                "role": "user",
-                "content": f"<inbox>{json.dumps(inbox, indent=2)}</inbox>",
-            })
-            messages.append({
-                "role": "assistant",
-                "content": "Noted inbox messages.",
-            })
-        response = completion(
-            model=MODEL,
-            messages=messages,
-            tools=TOOLS,
-            max_tokens=8000,
-        )
-        message = response.choices[0].message
-        messages.append(message.model_dump(exclude_unset=True))
-        if not message.tool_calls:
-            return
-        for tc in message.tool_calls:
-            tool_name = tc.function.name
-            args = json.loads(tc.function.arguments)
-            handler = TOOL_HANDLERS.get(tool_name)
+            messages.append({"role": "user", "content": f"<inbox>{json.dumps(inbox, indent=2)}</inbox>"})
+        reply = llm.chat(messages=messages, tools=TOOLS)
+        messages.append(reply.message)
+        if not reply.tool_calls:
+            return reply.text
+        for call in reply.tool_calls:
             try:
-                output = handler(**args) if handler else f"Unknown tool: {tool_name}"
-            except Exception as e:
-                output = f"Error: {e}"
-            print(f"> {tool_name}: {str(output)[:200]}")
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tc.id,
-                "name": tool_name,
-                "content": str(output),
-            })
+                output = TOOL_HANDLERS[call.name](**call.args)
+            except Exception as error:
+                output = f"Error: {error}"
+            print(f"\033[33m> {call.name}\033[0m {output[:200]}")
+            messages.append(llm.tool_result(call, output))
+
+
+def show_tasks() -> None:
+    TASKS_DIR.mkdir(exist_ok=True)
+    for path in sorted(TASKS_DIR.glob("task_*.json")):
+        task = json.loads(path.read_text())
+        marker = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}.get(task["status"], "[?]")
+        owner = f" @{task['owner']}" if task.get("owner") else ""
+        print(f"  {marker} #{task['id']}: {task['subject']}{owner}")
+
+
+def main() -> None:
+    history = [{"role": "system", "content": SYSTEM}]
+    if len(sys.argv) > 1:
+        history.append({"role": "user", "content": " ".join(sys.argv[1:])})
+        print(agent_loop(history))
+        return
+    print(f"11 autonomous agents in {WORKDIR}. Type /team, /inbox or /tasks to look around. Type q to quit.")
+    commands = {
+        "/team": lambda: print(TEAM.list_all()),
+        "/inbox": lambda: print(json.dumps(BUS.read_inbox("lead"), indent=2)),
+        "/tasks": show_tasks,
+    }
+    while True:
+        try:
+            task = input("\033[36m11 >> \033[0m").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if task.lower() in ("q", "quit", "exit"):
+            break
+        if task in commands:
+            commands[task]()
+        elif task:
+            history.append({"role": "user", "content": task})
+            print(agent_loop(history))
 
 
 if __name__ == "__main__":
-    history = [{"role": "system", "content": SYSTEM}]
-
-    if len(sys.argv) > 1:
-        query = " ".join(sys.argv[1:])
-        history.append({"role": "user", "content": query})
-        agent_loop(history)
-        msg = history[-1]
-        if isinstance(msg, dict) and msg.get("content"):
-            print(msg["content"])
-        sys.exit(0)
-
-    while True:
-        try:
-            query = input("\033[36m11 >> \033[0m")
-        except (EOFError, KeyboardInterrupt):
-            break
-        if query.strip().lower() in ("q", "exit", ""):
-            break
-        if query.strip() == "/team":
-            print(TEAM.list_all())
-            continue
-        if query.strip() == "/inbox":
-            print(json.dumps(BUS.read_inbox("lead"), indent=2))
-            continue
-        if query.strip() == "/tasks":
-            TASKS_DIR.mkdir(exist_ok=True)
-            for f in sorted(TASKS_DIR.glob("task_*.json")):
-                t = json.loads(f.read_text())
-                marker = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}.get(t["status"], "[?]")
-                owner = f" @{t['owner']}" if t.get("owner") else ""
-                print(f"  {marker} #{t['id']}: {t['subject']}{owner}")
-            continue
-        history.append({"role": "user", "content": query})
-        agent_loop(history)
-        msg = history[-1]
-        if isinstance(msg, dict) and msg.get("content"):
-            print(msg["content"])
-        print()
+    try:
+        main()
+    except llm.SetupError as error:
+        sys.exit(str(error))

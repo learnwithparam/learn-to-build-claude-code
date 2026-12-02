@@ -1,109 +1,86 @@
-# 12 Guide: Worktree Isolation
+# 12 guide: worktree isolation
 
-## The Problem: Shared State Conflicts
+## The problem
+Two agents share one folder. Agent A is halfway through a change to `src/auth.py`. Agent B runs the tests on that same file. The tests fail, and B reports a bug that is not real.
 
-When multiple agents work on the same codebase, they share the same files. Agent A edits `src/auth.py` while Agent B is reading it. Chaos.
-
-```
-Without isolation:
-  Agent A: edit src/auth.py (refactoring)
-  Agent B: read src/auth.py (testing)    ← sees half-finished refactor
-  Agent B: "Tests fail!"                 ← false alarm
+```text
+Agent A: edit src/auth.py     (half done)
+Agent B: run the tests        (sees the half-done file)
+Agent B: "the tests fail!"    (a false alarm)
 ```
 
-## The Solution: Git Worktrees
+## The fix: git worktrees
+A git worktree is a second folder that belongs to the same repo. It has its own branch and its own copy of the files. A change in one worktree does not show up in another.
 
-Git worktrees create separate working directories, each on its own branch:
-
-```
-Main repo:           .worktrees/auth-refactor/    .worktrees/add-tests/
-  src/auth.py          src/auth.py (modified)       src/auth.py (original)
-  src/main.py          src/main.py                  src/main.py
+```text
+main folder        .worktrees/auth/          .worktrees/tests/
+  src/auth.py        src/auth.py (changed)     src/auth.py (as before)
 ```
 
-Each worktree is a real directory with its own files. Changes in one don't affect others.
-
-## Two-Plane Architecture
-
-### Control Plane: Task Board
+Git does the hard part. The agent runs one command.
 
 ```python
-class TaskManager:
-    def bind_worktree(self, task_id, worktree_name):
-        task["worktree"] = worktree_name
+self._run_git(["worktree", "add", "-b", branch, str(path), base_ref])
+```
+
+## Two parts that work together
+The task board is the plan. Each task file in `.tasks/` can name a worktree.
+
+```python
+def bind_worktree(self, task_id, worktree, owner=""):
+    task = self._load(task_id)
+    task["worktree"] = worktree
+    if task["status"] == "pending":
         task["status"] = "in_progress"
 ```
 
-Tasks track *what* needs to be done and *where* it's being done.
+The worktrees are where the work runs. `WorktreeManager` keeps a list of them in `.worktrees/index.json`. Its main methods are these.
 
-### Execution Plane: Worktrees
+| Method | What it does |
+| --- | --- |
+| `create` | Runs `git worktree add` on a new branch `wt/<name>`. Links the task if you give one. |
+| `run` | Runs a shell command with the worktree as its folder |
+| `status` | Runs `git status` inside the worktree |
+| `keep` | Marks the worktree as kept, to look at later |
+| `remove` | Runs `git worktree remove`, unlinks the task and can mark it completed |
 
-```python
-class WorktreeManager:
-    def create(self, name, task_id=None):
-        # git worktree add -b wt/name .worktrees/name HEAD
-        # If task_id: bind task to this worktree
+`remove` refuses a worktree with changes in it, unless you pass `force`. The branch stays, so no commit is lost.
 
-    def run(self, name, command):
-        # Execute command inside the worktree directory
-        subprocess.run(command, cwd=worktree_path)
+## Safe names
+The model picks the worktree name, and the name becomes a folder. A name like `../../home` could point outside `.worktrees/`. So `_validate_name` allows only letters, numbers, dots, dashes and underscores, up to 40 of them. It also turns away `.` and `..`.
 
-    def remove(self, name, complete_task=False):
-        # git worktree remove .worktrees/name
-        # If complete_task: mark bound task as completed
-```
-
-## The Event Bus
-
-Append-only lifecycle logging:
+## The event bus
+Every step writes one line to `.worktrees/events.jsonl`. Lines are only ever added, never changed.
 
 ```python
-class EventBus:
-    def emit(self, event, task=None, worktree=None):
-        payload = {"event": event, "ts": time.time(), "task": task, "worktree": worktree}
-        with open("events.jsonl", "a") as f:
-            f.write(json.dumps(payload) + "\n")
+def emit(self, event, task=None, worktree=None, error=""):
+    payload = {"event": event, "ts": time.time(), "task": task or {}, "worktree": worktree or {}}
 ```
 
-Events provide a timeline of everything that happened:
-- `worktree.create.before` / `worktree.create.after`
-- `worktree.remove.before` / `worktree.remove.after`
-- `task.completed`
-- `worktree.keep`
+A full run leaves a story you can read with `worktree_events`.
+- `worktree.create.before`, then `worktree.create.after` or `worktree.create.failed`
+- `worktree.remove.before`, then `worktree.remove.after` or `worktree.remove.failed`
+- `task.completed` and `worktree.keep`
 
-## Typical Workflow
+## No repo, no worktrees
+Worktrees need a git repo with at least one commit. `git_problem` checks both when the agent starts. If one is missing, the agent prints what to do and stops.
 
+## A typical run
+
+```text
+1. task_create("add hello")                      -> task 1
+2. worktree_create("hello", task_id=1)           -> .worktrees/hello on branch wt/hello
+3. worktree_run("hello", "echo hi > hello.txt")  -> runs in .worktrees/hello
+4. worktree_run("hello", "git add . && git commit -m hello")
+5. worktree_remove("hello", complete_task=True)  -> task 1 is completed
 ```
-1. task_create("Refactor auth module")         → task #1
-2. worktree_create("auth-refactor", task_id=1) → .worktrees/auth-refactor/
-3. worktree_run("auth-refactor", "npm test")   → runs in isolated dir
-4. worktree_run("auth-refactor", "git add . && git commit -m 'refactor'")
-5. worktree_remove("auth-refactor", complete_task=True)
-   → removes worktree, marks task #1 completed
-```
 
-## Design Rationale
-
+## The choices
 | Choice | Why |
-|--------|-----|
-| Git worktrees | Built-in, lightweight, branch-based |
-| Name validation | Prevent path traversal attacks |
-| Event bus | Observability without cluttering task state |
-| Bidirectional binding | Tasks reference worktrees, index tracks tasks |
-| Keep option | Sometimes you want to preserve a worktree |
+| --- | --- |
+| Git worktrees | Built into git, quick to make, one branch each |
+| Name checks | A name can never reach outside `.worktrees/` |
+| An event log | You see what happened without filling the task files |
+| Keep or remove | Sometimes you want to look at the work before you throw it away |
 
-## The Bigger Picture
-
-Claude Code uses worktrees for exactly this purpose:
-- Each task gets an isolated directory
-- Commands run inside the worktree, not the main repo
-- When done, the worktree can be kept (for review) or removed (cleanup)
-- Events provide an audit trail
-
-This is the culmination of the workshop: a complete system with task management, team coordination, and execution isolation.
-
----
-
-**Isolation turns parallel work from dangerous to safe.**
-
-[← Autonomous Agents Guide](../11-autonomous-agents/GUIDE.md) | [Back to README](./README.md)
+[Back to README](./README.md) | [Previous guide: autonomous agents](../11-autonomous-agents/GUIDE.md)

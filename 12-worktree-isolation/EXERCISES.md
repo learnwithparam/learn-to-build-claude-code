@@ -1,60 +1,49 @@
-# 12 Exercises — Worktree Isolation
+# 12 exercises: worktree isolation
 
-## Exercise 1: Create and Use a Worktree
+## Exercise 1: make and use a worktree
+Goal: see that a worktree keeps changes apart.
 
-**Goal**: See directory-level isolation in action.
+1. Run `make 12-worktree-isolation` inside a git repo.
+2. Ask for a task and a worktree.
 
-1. Run the agent in a git repository: `make 12-worktree-isolation`
-2. Create a task and worktree:
-   ```
-   >> create a task "Add hello feature" and create a worktree for it
-   ```
-3. Run a command in the worktree: ask the agent to create a file inside it
-4. Verify the file exists in the worktree but NOT in the main repo
-5. Check worktree status with `worktree_status`
+```text
+12 >> make a task "add hello feature" and a worktree named hello for it
+```
 
-**Checkpoint**: Changes in the worktree are isolated from the main working directory.
+3. Ask the agent to make a file inside the worktree.
+4. Look in `.worktrees/hello`. Then look in your main folder.
+5. Ask for `worktree_status` on `hello`.
 
----
+Check: the file is in the worktree, and not in the main folder.
 
-## Exercise 2: Parallel Task Execution
+## Exercise 2: two tasks side by side
+Goal: run two tasks in two worktrees.
 
-**Goal**: Run two tasks in separate worktrees simultaneously.
+1. Make two tasks: "add feature A" and "add feature B".
+2. Make one worktree for each task.
+3. Write a different file in each worktree.
+4. Check that each worktree has only its own file.
+5. Ask for `worktree_list` and `task_list`.
 
-1. Create two tasks: "Add feature A" and "Add feature B"
-2. Create a worktree for each task
-3. Run commands in both worktrees (create different files in each)
-4. Verify that each worktree has only its own changes
-5. List all worktrees and their bound tasks
+Check: the two tasks never touched each other's files.
 
-**Checkpoint**: Two tasks execute in parallel without interfering with each other.
+## Exercise 3: the full life of a worktree
+Goal: go from create to remove and read the log.
 
----
+1. Make a task and a worktree for it.
+2. Do some work inside the worktree. Commit it there.
+3. Remove the worktree with `complete_task` set to true.
+4. Ask for `task_list`. The task should be completed.
+5. Ask for `worktree_events`.
 
-## Exercise 3: Complete the Full Lifecycle
+Check: the log shows the create events, the remove events and `task.completed`.
 
-**Goal**: Exercise create → work → remove with task completion.
+## Exercise 4: add a merge tool
+Goal: bring the work back into the main branch.
 
-1. Create a task and bind it to a worktree
-2. Do some work inside the worktree (create/edit files)
-3. Remove the worktree with `complete_task=True`
-4. Verify the task status changed to "completed"
-5. Check `worktree_events` to see the full lifecycle timeline
+1. Add a `worktree_merge` tool. It runs `git merge wt/<name>` in the main folder.
+2. If the merge fails, return the git message so the model can see the conflict.
+3. Emit `worktree.merge.before` and `worktree.merge.after` events.
+4. Try the full flow: create, work, commit, merge, remove.
 
-**Checkpoint**: The event log shows create → work → remove → task.completed.
-
----
-
-## Exercise 4: Add Worktree Merge Support
-
-**Goal**: Extend the workflow with branch merging.
-
-1. Add a `worktree_merge` tool that:
-   - Runs `git merge` from the worktree branch into main
-   - Handles merge conflicts by reporting them
-   - Optionally removes the worktree after successful merge
-2. Add a `worktree.merge.before` and `worktree.merge.after` event
-3. Test the full flow: create → work → commit → merge → remove
-4. Handle the case where merge conflicts occur
-
-**Checkpoint**: You can complete the full git workflow: branch → work → merge → cleanup.
+Check: you can go from branch to merge to cleanup with tools alone.

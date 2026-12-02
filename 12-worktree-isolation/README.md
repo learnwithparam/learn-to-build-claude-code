@@ -1,86 +1,69 @@
-# 12: Worktree Isolation — Git Worktrees Per Task
+# 12: Worktree isolation
 
-> **Key Insight**: Isolate by directory, coordinate by task ID.
+> Key idea: give each task its own folder. Tasks say what to do. Worktrees are where it gets done.
 
-## What You'll Learn
+## What you will learn
+- What a git worktree is: a second folder of the same repo, on its own branch.
+- How to link a task on the board to one worktree.
+- How to run commands inside a worktree, so the main folder stays clean.
+- How an event log records each step, so you can see what happened.
 
-- **Git worktrees** — parallel branches in separate directories
-- **Task-worktree binding** — connecting tasks to execution environments
-- **Control vs execution planes** — task board coordinates, worktrees execute
-- **Event logging** — append-only lifecycle events for observability
+## Before you start
+- You ran `make setup` and put your key in `.env`.
+- You did [11: Autonomous agents](../11-autonomous-agents/README.md) and [07: Task system](../07-task-system/README.md).
+- You run it inside a git repo with at least one commit. The workshop folder is one.
 
-## Prerequisites
+To try it in a fresh, empty folder, make a repo first.
 
-- Completed [11: Autonomous Agents](../11-autonomous-agents/README.md)
-- Understand autonomous task claiming and team coordination
-- A git repository to work in (worktree tools require git)
+```bash
+git init && git commit --allow-empty -m start
+```
 
-## How to Run
+## Run it
 
 ```bash
 make 12-worktree-isolation
-# or
-uv run python 12-worktree-isolation/agent.py
 ```
 
-## What's New vs Module 11
+Expect: `12 worktree isolation in <your repo>. Type q to quit.`
 
-| Feature | 11 (Autonomous) | 12 (Worktree Isolation) |
-|---------|-----------------|------------------------|
-| Isolation | Shared working directory | Separate worktree per task |
-| Parallelism | Same files, risk of conflicts | Independent directories |
-| Lifecycle | In-memory state | Persistent event log |
-| Tools | 14 | 16 (+ worktree_create, worktree_run, etc.) |
+Then ask for a task that gets its own worktree.
 
-## Key Concept: Two Planes
-
-```
-CONTROL PLANE (task board)     EXECUTION PLANE (worktrees)
-+-------------------------+    +-------------------------+
-| .tasks/                 |    | .worktrees/             |
-|   task_1.json           |    |   auth-refactor/        |
-|     worktree: "auth-*"  |--->|     (git worktree)      |
-|   task_2.json           |    |   add-tests/            |
-|     worktree: "add-*"   |--->|     (git worktree)      |
-+-------------------------+    +-------------------------+
-                               |   index.json            |
-                               |   events.jsonl          |
-                               +-------------------------+
+```text
+12 >> make a task "add hello", make a worktree named hello for it, and write hello.txt inside it
 ```
 
-Tasks track what needs to be done. Worktrees provide isolated environments to do it.
+Expect: yellow `>` lines for `task_create`, `worktree_create` and `worktree_run`, then a short answer.
 
-## Worktree Lifecycle
+The new folder is `.worktrees/hello`. The file is there, and not in your main folder.
 
-```
-create  → active directory with its own branch
-run     → execute commands inside the worktree
-status  → check git status within the worktree
-keep    → mark as kept (preserve for later)
-remove  → delete worktree, optionally complete task
+Outside a git repo, the agent stops at once with a message that tells you how to make one.
+
+## What to watch
+1. `worktree_create` makes a new branch, `wt/hello`, in a new folder.
+2. The task now shows `wt=hello`. The board knows where the work lives.
+3. `worktree_run` runs the command in that folder, not in yours.
+4. `worktree_events` shows the log: before, after and failed events for each step.
+
+## The idea in one picture
+
+```text
+task board (.tasks/)          worktrees (.worktrees/)
+  task_1: add hello  ------->   hello/   branch wt/hello
+  task_2: add tests  ------->   tests/   branch wt/tests
+                                index.json    which worktrees exist
+                                events.jsonl  what happened, in order
 ```
 
 ## Files
+| File | What it holds |
+| --- | --- |
+| [agent.py](./agent.py) | `EventBus`, `TaskManager`, `WorktreeManager` and 16 tools |
+| [GUIDE.md](./GUIDE.md) | A slower walk through the code |
+| [EXERCISES.md](./EXERCISES.md) | Four things to try |
 
-| File | Lines | Description |
-|------|-------|-------------|
-| [`agent.py`](./agent.py) | ~780 | Full agent with EventBus, TaskManager, WorktreeManager |
+## Where to go next
+This is the last module. You built the agent loop, then tools, plans, helpers, memory, tasks, teams and now isolation. Go back to the [course overview](../README.md) to see all twelve steps side by side. Then read the [Claude Code docs](https://code.claude.com/docs) to compare your agent with the real one.
 
-## Workshop Complete!
-
-You've built a fully capable AI coding agent from scratch:
-
-```
-01  Agent Loop          → 17 lines, 1 tool     → "The loop"
-02  Bash Agent          → ~130 lines, 1 tool   → "Structure matters"
-03  Tool Design         → ~270 lines, 4 tools  → "The model IS the agent"
-04  Structured Planning → ~310 lines, 5 tools  → "Make plans visible"
-05  Subagents & Skills  → ~690 lines, 7 tools  → "Divide, conquer, know"
-06  Context Compaction  → ~280 lines, 6 tools  → "Forget strategically"
-07  Task System         → ~250 lines, 8 tools  → "State outside context"
-08  Background Tasks    → ~240 lines, 6 tools  → "Don't block"
-09  Agent Teams         → ~410 lines, 9 tools  → "Communicate"
-10  Team Protocols      → ~490 lines, 12 tools → "Coordinate"
-11  Autonomous Agents   → ~580 lines, 14 tools → "Find work"
-12  Worktree Isolation  → ~780 lines, 16 tools → "Isolate execution"
-```
+### In the real Claude Code
+Claude Code can start a subagent in its own git worktree. Its edits then do not touch your folder. Each subagent also has its own context window and its own system prompt. Read about subagents in the [docs](https://code.claude.com/docs/en/sub-agents).
