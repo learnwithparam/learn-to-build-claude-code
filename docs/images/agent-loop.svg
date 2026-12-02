@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 300" width="720" height="300" font-family="Helvetica, Arial, sans-serif" font-size="15">
+  <title>The agent loop: your task goes to the model, the model asks for tools, your code runs them and sends the results back</title>
+  <rect width="720" height="300" fill="#ffffff"/>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#333333"/>
+    </marker>
+  </defs>
+  <rect x="20" y="115" width="120" height="60" rx="10" fill="#eef3ff" stroke="#3366cc" stroke-width="2"/>
+  <text x="80" y="140" text-anchor="middle" fill="#111111">You</text>
+  <text x="80" y="160" text-anchor="middle" fill="#555555" font-size="13">a task</text>
+
+  <rect x="210" y="40" width="160" height="70" rx="10" fill="#fff4e5" stroke="#cc7a00" stroke-width="2"/>
+  <text x="290" y="68" text-anchor="middle" fill="#111111">Model</text>
+  <text x="290" y="90" text-anchor="middle" fill="#555555" font-size="13">llm.chat(...)</text>
+
+  <rect x="450" y="40" width="250" height="70" rx="10" fill="#eaf7ea" stroke="#2e8b57" stroke-width="2"/>
+  <text x="575" y="68" text-anchor="middle" fill="#111111">Your code runs the tools</text>
+  <text x="575" y="90" text-anchor="middle" fill="#555555" font-size="13">bash, read, write, edit ...</text>
+
+  <rect x="210" y="190" width="160" height="70" rx="10" fill="#f3f3f3" stroke="#666666" stroke-width="2"/>
+  <text x="290" y="218" text-anchor="middle" fill="#111111">Answer</text>
+  <text x="290" y="240" text-anchor="middle" fill="#555555" font-size="13">no tool calls left</text>
+
+  <line x1="140" y1="135" x2="208" y2="95" stroke="#333333" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="370" y1="62" x2="448" y2="62" stroke="#333333" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="409" y="52" text-anchor="middle" fill="#333333" font-size="12">tool calls</text>
+  <path d="M575,110 C575,150 330,150 310,112" fill="none" stroke="#333333" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="470" y="160" text-anchor="middle" fill="#333333" font-size="12">results go back, repeat</text>
+  <line x1="290" y1="110" x2="290" y2="188" stroke="#333333" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+  <text x="300" y="175" fill="#333333" font-size="12">done</text>
+</svg>

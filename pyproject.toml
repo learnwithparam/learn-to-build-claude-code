@@ -1,17 +1,20 @@
 [project]
-name = "learn-claude-agent-sdk"
-version = "0.1.0"
-description = "Build Your Own Claude Code Workshop - Learn AI agent fundamentals step by step"
-authors = [{ name = "Param Harrison", email = "param@learnwithparam.com" }]
-requires-python = ">=3.10"
+name = "learn-to-build-claude-code"
+version = "0.2.0"
+description = "Build a small coding agent, one idea at a time, and see how Claude Code works inside."
+requires-python = ">=3.11,<3.13"
 dependencies = [
-    "litellm>=1.40.0",
-    "python-dotenv>=1.0.0",
+    "litellm>=1.111.1",
+    "python-dotenv>=1.2.4",
+    "pydantic>=2.14.4",
 ]
 
-[tool.hatch.build.targets.wheel]
-packages = ["."]
+[dependency-groups]
+dev = [
+    "nbclient>=0.11.0",
+    "nbformat>=5.11.1",
+    "ipykernel>=7.4.0",
+]
 
-[build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+[tool.uv]
+package = false

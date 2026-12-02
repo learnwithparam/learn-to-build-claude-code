@@ -1,72 +1,54 @@
-# 01 Guide: The Minimal Agent
+# 01 guide: the smallest agent
 
-## The Core Truth
-
-Every AI coding agent — Claude Code, Cursor, Codex CLI, Devin — is built on the same pattern:
+## The loop
+Every coding agent runs on the same loop. Here it is from `agent.py`.
 
 ```python
-while True:
-    response = completion(model=MODEL, messages=messages, tools=TOOLS)
-    message = response.choices[0].message
-    if not message.tool_calls:
-        return message.content
-    for tc in message.tool_calls:
-        result = execute(tc.function.name, tc.function.arguments)
-        messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+def agent_loop(messages: list) -> str:
+    while True:
+        reply = llm.chat(messages=messages, tools=TOOLS)
+        messages.append(reply.message)
+        if not reply.tool_calls:
+            return reply.text
+        for call in reply.tool_calls:
+            output = bash(call.args["command"])
+            messages.append(llm.tool_result(call, output))
 ```
 
-That's it. The model calls tools until it's done. Everything else is refinement.
+Read it line by line.
+1. Send the whole chat and the list of tools to the model.
+2. Keep the reply in the chat, so the model can see what it asked for.
+3. If the reply asks for no tool, the model is done. Return its text.
+4. Otherwise run each tool call and add the result to the chat.
+5. Go round again.
 
-## Why Bash is Enough
+Your code never decides what to do next. The model does. Your code only runs tools and carries results.
 
-Unix philosophy: everything is a file, everything can be piped.
+## Where the model call lives
+All model calls go through `llm.py` at the top of the repo. `llm.chat` sends one request and gives back a `Reply`. The parts used here are `text`, `tool_calls` and `message`. Each tool call has an `id`, a `name` and `args`.
 
-| You need | Bash command |
-|----------|-------------|
-| Read files | `cat`, `head`, `grep` |
-| Write files | `echo '...' > file` |
-| Search | `find`, `grep`, `rg` |
-| Execute | `python`, `npm`, `make` |
-| **Subagent** | `python 01-agent-loop/agent.py "task"` |
+`llm.tool` writes the tool description the model reads. The model never sees your Python. It only sees the name, the short text and the inputs.
 
-The last line is the key insight: **calling itself via bash implements subagents**. No special framework needed — just recursion through process spawning.
+## Why bash is enough
+The shell can already do most jobs.
 
-## How Subagents Work
+| You need | Shell command |
+| --- | --- |
+| Read a file | `cat`, `head`, `grep` |
+| Write a file | `echo '...' > file` |
+| Search | `find`, `grep` |
+| Run code | `python`, `npm`, `make` |
+| A helper agent | `python 01-agent-loop/agent.py "task"` |
 
-```
-Main Agent
-  └─ bash: python 01-agent-loop/agent.py "analyze architecture"
-       └─ Subagent (isolated process, fresh history)
-            ├─ bash: find . -name "*.py"
-            ├─ bash: cat src/main.py
-            └─ Returns summary via stdout
-```
+The last row matters. The agent can start a copy of itself with a new task. That copy has its own fresh chat. It prints a short answer, and the first agent reads it as a tool result. Module 02 shows this on purpose.
 
-**Process isolation = Context isolation**:
-- Child process has its own `history=[]`
-- Parent captures stdout as tool result
-- Recursive calls enable unlimited nesting
+## What is missing
+| Missing piece | Where it comes in |
+| --- | --- |
+| More tools than bash | [03: Tool design](../03-tool-design/) |
+| A to-do list | [04: Structured planning](../04-structured-planning/) |
+| Helper agents and skills | [05: Subagents and skills](../05-subagents-and-skills/) |
 
-## What 17 Lines Proves
+You do not need any of these for a working agent. Each one makes it better at long jobs.
 
-1. **One tool is enough** — Bash is the gateway to everything
-2. **Recursion = hierarchy** — Self-calls implement subagents
-3. **Process = isolation** — OS provides context separation
-4. **Prompt = constraint** — Instructions shape behavior
-
-## What's Missing (and Why)
-
-| Feature | Status | Added In |
-|---------|--------|----------|
-| Multiple tools | ❌ | [Tool Design](../03-tool-design/) |
-| Todo tracking | ❌ | [Structured Planning](../04-structured-planning/) |
-| Agent types | ❌ | [Subagents & Skills](../05-subagents-and-skills/) |
-| Skills/knowledge | ❌ | [Subagents & Skills](../05-subagents-and-skills/) |
-
-That's the point — you don't need any of it for a working agent.
-
----
-
-**Bash is All You Need.**
-
-[← README](./README.md) | [Next: Bash Agent →](../02-bash-agent/GUIDE.md)
+[Back to README](./README.md) | [Next guide: bash agent](../02-bash-agent/GUIDE.md)

@@ -1,31 +1,24 @@
-# Build Your Own Claude Code Workshop
+# Build your own coding agent
 
-Learn how modern AI coding agents work by building one from scratch: from a 17-line agent to a full production-grade system with teams and worktree isolation.
+Teaching code. Twelve modules, each a single `agent.py` that adds one idea to the agent loop.
 
-**This is teaching material, not a product.** The bar is that a learner can clone it and run it.
-Optimise for a working first command and a clear error when something is missing, not for architecture.
+## Commands
+- `make setup` installs the packages with uv and makes `.env` from `env.example`.
+- `make 01-agent-loop` (or any module folder name) runs one module. `make run` runs 01.
+- `make test` runs the offline tests in `tests.py`. A fake `llm.chat` plays the model.
+- `make check` runs `scripts/check.py`. It must print `check: 0 problems`.
+- `make verify` runs `scripts/verify.py`, the paid proof on real models. It reads `scripts/verify.toml`.
 
-## Running it
-
-```bash
-make help
-make install
-make run
-make test
-```
-
-All targets: `help`, `install`, `run`, `test`, `clean`.
-
-Python project (`pyproject.toml`). Use the repo's own virtualenv; never install into the system
-interpreter.
+## Layout
+- `NN-name/agent.py` with `README.md`, `GUIDE.md` and `EXERCISES.md` beside it.
+- `llm.py` is the only file that calls a model or names one. It is copied from the workshop kit. Do not edit it.
+- `scripts/check.py`, `scripts/verify.py` and `.github/workflows/check.yml` also come from the kit.
+- `skills/` holds the sample skills that module 05 loads.
+- `docs/images/` holds the README picture.
 
 ## Rules
-
-- **Never break the first-run path.** A learner hitting an error in step one abandons the workshop.
-  If you change setup, run it from a clean clone before calling it done.
-- **Explanations belong in the README and in notebook prose**, not in long code comments. The code is
-  the lesson; it should read as the clearest version of the idea.
-- **No em dashes** in prose, per the house rules in
-  `/Users/param/.claude/skills/lwp-shared/house-rules.md`.
-- **Pin what you can.** A workshop that worked last term and breaks this term because an upstream
-  package moved is the most common failure here.
+- Every module puts the repo root on `sys.path`, imports `llm` and runs its own loop on `llm.chat`.
+- No model names, no `temperature`, no direct SDK calls outside `llm.py`.
+- Plain English in every Markdown file: grade 6, short sentences, no em dashes.
+- `env.example` lists every setting the code reads. Never commit `.env` or a key.
+- Never break the first run: `make setup`, then `make run`.
