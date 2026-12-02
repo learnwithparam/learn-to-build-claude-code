@@ -1,124 +1,67 @@
-# 04 Guide: Structured Planning
+# 04 guide: structured planning
 
-## The Problem: Context Fade
+## The problem: the plan fades
+The agent in 03 can plan. But the plan lives only in its chat. Say you ask for three things: fix the login code, add tests, and update the docs.
 
-In the Intermediate agent, plans exist only in the model's "head":
-
-```
-"I'll do A, then B, then C"  (invisible)
-After 10 tool calls: "Wait, what was I doing?"
-```
-
-This is "Context Fade" — as the conversation grows, early intentions get buried under tool results. The model loses track.
-
-## The Solution: TodoWrite
-
-One new tool that fundamentally changes behavior:
-
-```python
-{
-    "name": "TodoWrite",
-    "input_schema": {
-        "items": [{
-            "content": "Task description",
-            "status": "pending | in_progress | completed",
-            "activeForm": "Present tense: 'Reading files'"
-        }]
-    }
-}
+```text
+Model: "I will do A, then B, then C."
+... ten tool calls later, with long file dumps in between ...
+Model: "What was I doing?"
 ```
 
-The `activeForm` gives real-time visibility:
+Each tool result pushes that first plan further back. The model may skip a step, or do one twice. We call this context fade.
 
-```
-[>] Reading authentication code...  <- activeForm
-[ ] Add unit tests
+## The fix: one new tool
+`TodoWrite` lets the model write its plan down as a list. Each item has three fields.
+
+| Field | What it holds | Example |
+| --- | --- | --- |
+| `content` | The step | `Add the tests` |
+| `status` | `pending`, `in_progress` or `completed` | `in_progress` |
+| `activeForm` | The step as it runs | `Adding the tests` |
+
+The model sends the whole list each time. The new list replaces the old one. The tool sends back the list as text, so the newest plan is always near the end of the chat.
+
+```text
+[x] Fix the login code
+[>] Add the tests <- Adding the tests
+[ ] Update the docs
+(1/3 completed)
 ```
 
 ## The TodoManager
-
-A list with constraints:
-
-```python
-class TodoManager:
-    def __init__(self):
-        self.items = []  # Max 20
-
-    def update(self, items):
-        # Each needs: content, status, activeForm
-        # Status: pending | in_progress | completed
-        # Only ONE can be in_progress
-```
-
-### Why These Constraints?
+`TodoManager` in `agent.py` holds the list. Its `update` method checks each new list before it keeps it.
 
 | Rule | Why |
-|------|-----|
-| Max 20 items | Prevents infinite task lists |
-| One in_progress | Forces focus on one thing |
-| Required fields | Structured, parseable output |
+| --- | --- |
+| At most 20 items | A list that never ends is no plan at all |
+| Only one item `in_progress` | The model works on one thing at a time |
+| Each item needs `content` and `activeForm` | You and the model can both read each step |
+| Status must be one of three words | The marks on screen stay clear |
 
-These aren't arbitrary — they're **guardrails** that make the model more effective.
+If a rule fails, `update` raises an error. The loop catches it and sends the error text back as the tool result. The model reads it and tries again. The old list stays as it was.
 
-## System Reminders (Soft Prompts)
+These rules do not hold the model back. They give it a shape to work in.
+
+## Two reminders
+A rule can force a shape. It cannot make the model use the tool. For that, the agent adds short notes to the chat.
+
+- `INITIAL_REMINDER` goes with your first task. It asks for a plan first.
+- `NAG_REMINDER` goes in when the model has gone `NAG_AFTER` rounds with no `TodoWrite` call. A round is one reply with tool calls.
+
+The nag check sits inside `agent_loop`, so it can fire in the middle of a long job. After a nag, the count starts again from zero.
 
 ```python
-# Shown at conversation start
-INITIAL_REMINDER = "<reminder>Use TodoWrite for multi-step tasks.</reminder>"
-
-# Shown if model hasn't updated todos in 10+ rounds
-NAG_REMINDER = "<reminder>10+ turns without todo update. Please update todos.</reminder>"
+if any(call.name == "TodoWrite" for call in reply.tool_calls):
+    rounds_without_todo = 0
+else:
+    rounds_without_todo += 1
+if rounds_without_todo >= NAG_AFTER:
+    messages.append({"role": "user", "content": NAG_REMINDER})
+    rounds_without_todo = 0
 ```
 
-Key insight: NAG_REMINDER is injected **inside the agent loop**, so the model sees it during long-running tasks, not just between tasks.
+## When a list helps
+Not every task needs one. Asking what is in a file needs no plan. A list helps when a job has many steps, touches many files, or runs for many tool calls. A good rule of thumb: if you would write a checklist for it, so should the agent.
 
-## The Feedback Loop
-
-When model calls `TodoWrite`:
-
-```
-Input:
-  [x] Refactor auth (completed)
-  [>] Add tests (in_progress)
-  [ ] Update docs (pending)
-
-Returned:
-  "[x] Refactor auth
-   [>] Add tests
-   [ ] Update docs
-   (1/3 completed)"
-```
-
-Model sees its own plan. Updates it. Continues with context.
-
-## When Todos Help
-
-Not every task needs them:
-
-| Good For | Why |
-|----------|-----|
-| Multi-step work | 5+ steps to track |
-| Long conversations | 20+ tool calls |
-| Complex refactoring | Multiple files |
-| Teaching | Visible "thinking" |
-
-Rule of thumb: **if you'd write a checklist, use todos**.
-
-## The Deeper Insight
-
-> **Structure constrains AND enables.**
-
-Todo constraints (max items, one in_progress) **enable** (visible plan, tracked progress).
-
-This pattern appears everywhere in agent design:
-- `max_tokens` constrains → enables manageable responses
-- Tool schemas constrain → enable structured calls
-- Todos constrain → enable complex task completion
-
-Good constraints aren't limitations. They're scaffolding.
-
----
-
-**Explicit planning makes agents reliable.**
-
-[← Tool Design Guide](../03-tool-design/GUIDE.md) | [Back to README](./README.md) | [Next: Subagents & Skills →](../05-subagents-and-skills/GUIDE.md)
+[Back to README](./README.md) | [Next guide: subagents and skills](../05-subagents-and-skills/GUIDE.md)

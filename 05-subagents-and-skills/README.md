@@ -1,86 +1,89 @@
-# 05: Subagents & Skills — Subagents + Skills
+# 05: Subagents and skills
 
-> **Key Insight**: Subagents isolate context. Skills inject expertise. Together they make a production-grade agent.
+> Key idea: a subagent keeps the main chat clean. A skill gives the model know-how only when it needs it.
 
-## What You'll Learn
+## What you will learn
+- Why one long chat gets full of noise on a big job.
+- How a subagent runs its own loop with a fresh chat, and hands back only a summary.
+- How each kind of subagent gets only the tools it needs.
+- How a skill file teaches the model a kind of job, with no training.
+- Why the skill text goes in a tool result and not in the system prompt.
 
-- **Context isolation** — how subagents keep the main conversation clean
-- **Agent types** — explore, code, plan — each with filtered tools
-- **Knowledge externalization** — teaching AI through editable files instead of training
-- **Cache-preserving injection** — why skills go in tool results, not system prompts
-- **Progressive disclosure** — loading knowledge on-demand to keep context lean
+## Before you start
+- You ran [04: Structured planning](../04-structured-planning/README.md) and know `TodoWrite`.
 
-## Prerequisites
+## This module has two files
+This module adds two ideas, so it comes in two steps. Read them in order.
 
-- Completed [04: Structured Planning](../04-structured-planning/README.md)
-- Understand TodoManager and structured planning
+| File | Part | What it adds | Tools |
+| --- | --- | --- | --- |
+| [subagent.py](./subagent.py) | 1 | The `Task` tool, which starts a subagent | 6 |
+| [agent.py](./agent.py) | 2 | Part 1 plus the `Skill` tool, which loads a skill | 7 |
 
-> **Why the jump?** Level 04 was ~310 lines. This level is ~780 lines — a significant leap. That's intentional: subagents and skills are the two mechanisms that turn a capable agent into a production-grade one. Part 1 (subagent.py, ~620 lines) can be studied on its own first if you want to take it in stages.
+`make 05-subagents-and-skills` runs `agent.py`, the full version.
 
-## How to Run
+## Run it
+Part 1, subagents only:
 
 ```bash
-# Full agent with subagents + skills
-make 05-subagents-and-skills
-# or
-uv run python 05-subagents-and-skills/agent.py
-
-# Subagent-only version (intermediate step)
 uv run python 05-subagents-and-skills/subagent.py
 ```
 
-## This Level Has Two Parts
+Expect: `05 subagents in <your folder>. Agent types: explore, code, plan. Type q to quit.`
 
-### Part 1: Subagents (`subagent.py`)
+Part 2, subagents and skills:
 
-The **Task tool** — spawn child agents with isolated context:
-
-| Agent Type | Tools | Purpose |
-|------------|-------|---------|
-| `explore` | bash, read_file | Read-only search & analysis |
-| `code` | all tools | Full implementation |
-| `plan` | bash, read_file | Design without modifying |
-
-### Part 2: Skills (`agent.py`)
-
-The **Skill tool** — load domain knowledge on-demand:
-
-| Skill | Description |
-|-------|-------------|
-| `agent-builder` | How to build AI agents |
-| `code-review` | Systematic code review checklist |
-| `mcp-builder` | MCP server development |
-| `pdf` | PDF processing techniques |
-
-## Key Concepts
-
-### Context Pollution Problem
-```
-Single-Agent:  cat file1 → cat file2 → ... 15 files ... → "What was I doing?"
-With Subagent: Task(explore) → clean summary → continue with clean context
+```bash
+make 05-subagents-and-skills
 ```
 
-### Tools vs Skills
+Expect: `05 subagents and skills in <your folder>. Type q to quit.` Then a line that starts with `Skills:` and names the skills it found.
+
+You can also pass one task to either file.
+
+```bash
+uv run python 05-subagents-and-skills/subagent.py "use an explore subagent to list the files here"
+uv run python 05-subagents-and-skills/agent.py "load the code-review skill and list its steps"
 ```
-Tools  = What model CAN do   (bash, read_file, write_file)
-Skills = How model KNOWS to do   (PDF processing, MCP dev)
+
+Expect: a yellow `> Task` or `> Skill` line. A subagent shows its own purple lines, such as `[explore] > bash`. Then you get a short answer.
+
+## What to watch
+1. A subagent starts with only two messages: its own system prompt and the job. It never sees your chat.
+2. The parent gets back one tool result: the summary. All the files the subagent read stay out of the main chat.
+3. An `explore` or `plan` subagent has no write tools. If it asks for one anyway, it gets an error.
+4. When a task matches a skill, the model calls `Skill` first. The skill text comes back as a tool result.
+
+## The idea in one picture
+
+```text
+main chat:  task -> Task(explore, "find the login code") -> "It is in src/auth.py" -> ...
+                       |
+subagent:   fresh chat -> bash -> read_file -> bash -> summary
+
+main chat:  task -> Skill("code-review") -> <skill text> -> follows the steps -> ...
 ```
+
+## The skills
+`agent.py` reads every `skills/<name>/SKILL.md` in this repo. It finds that folder from where the file lives, so it works from any folder. These skills ship with the repo.
+
+| Skill | What it is for |
+| --- | --- |
+| [agent-builder](../skills/agent-builder/SKILL.md) | Building AI agents |
+| [code-review](../skills/code-review/SKILL.md) | A step by step code review |
+| [mcp-builder](../skills/mcp-builder/SKILL.md) | Building MCP servers |
+| [pdf](../skills/pdf/SKILL.md) | Working with PDF files |
 
 ## Files
+| File | What it holds |
+| --- | --- |
+| [subagent.py](./subagent.py) | Part 1: `AGENT_TYPES`, the `Task` tool and `run_task` |
+| [agent.py](./agent.py) | Part 2: all of part 1, plus `SkillLoader` and the `Skill` tool |
+| [GUIDE.md](./GUIDE.md) | A slower walk through both parts |
+| [EXERCISES.md](./EXERCISES.md) | Four things to try |
 
-| File | Lines | Description |
-|------|-------|-------------|
-| [`subagent.py`](./subagent.py) | ~520 | Part 1: Subagent mechanism |
-| [`agent.py`](./agent.py) | ~690 | Part 2: Full agent with skills |
+## Where to go next
+Next: [06: Context compaction](../06-context-compaction/README.md).
 
-## Workshop Complete! 🎉
-
-You've built a fully capable AI coding agent from scratch:
-
-```
-Noob       → 17 lines, 1 tool      → "The loop"
-Beginner   → ~130 lines, 1 tool    → "Structure matters"
-Intermediate → ~270 lines, 4 tools → "The model IS the agent"
-Advanced   → ~310 lines, 5 tools   → "Make plans visible"
-Expert     → ~780 lines, 7 tools   → "Divide, conquer, and know"
-```
+### In the real Claude Code
+Claude Code has subagents too. Each one has its own context window and its own system prompt, and you can define your own as Markdown files in `.claude/agents/`. Skills there are folders with a `SKILL.md` file, kept in `.claude/skills/`. Claude loads a skill only when its job comes up. See the docs on [subagents](https://code.claude.com/docs/en/sub-agents) and [skills](https://code.claude.com/docs/en/skills).
