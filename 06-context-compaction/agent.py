@@ -1,285 +1,206 @@
-#!/usr/bin/env python3
-"""
-06: Context Compaction — Three-Layer Compression
+"""06: Context compaction. Three layers keep the chat small, so the agent can keep working.
 
-Three-layer compression pipeline so the agent can work indefinitely:
-  Layer 1: micro_compact — silently trim old tool results (every turn)
-  Layer 2: auto_compact — save transcript + LLM summary (when tokens > threshold)
-  Layer 3: compact tool — model triggers manual compression
+Layer 1, micro_compact: before every model call, cut old tool results down to a short note.
+Layer 2, auto_compact: when the chat gets too big, save it to disk and swap it for a summary.
+Layer 3, the compact tool: the model asks for the same summary when it wants one.
 
-Builds on 05 by adding memory management. Without compaction,
-long conversations eventually exhaust the context window.
-
-Usage:
+Run it:
     uv run python 06-context-compaction/agent.py
+    uv run python 06-context-compaction/agent.py "read every README here and sum them up"
 """
 
 import json
-import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from dotenv import load_dotenv
-from litellm import completion
-
-load_dotenv(override=True)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import llm  # noqa: E402
 
 WORKDIR = Path.cwd()
-MODEL = os.getenv("MODEL_ID", "anthropic/claude-3-5-sonnet-20241022")
-os.environ.setdefault("LITELLM_LOG", "ERROR")
-
-SYSTEM = f"You are a coding agent at {WORKDIR}. Use tools to solve tasks."
-
-THRESHOLD = 50000
-TRANSCRIPT_DIR = WORKDIR / ".transcripts"
+SYSTEM = f"You are a coding agent in {WORKDIR}. Use tools to do the task. Be brief."
+THRESHOLD = 50_000
 KEEP_RECENT = 3
+TRANSCRIPT_DIR = WORKDIR / ".transcripts"
 
 
 def estimate_tokens(messages: list) -> int:
-    """Rough token count: ~4 chars per token."""
+    """A rough count: about four characters per token."""
     return len(str(messages)) // 4
 
 
-# -- Layer 1: micro_compact — replace old tool results with placeholders --
-
 def micro_compact(messages: list) -> list:
-    """Trim old tool-result messages (role=tool) to short placeholders."""
-    tool_indices = []
-    for idx, msg in enumerate(messages):
-        if msg.get("role") == "tool":
-            tool_indices.append(idx)
-
-    if len(tool_indices) <= KEEP_RECENT:
-        return messages
-    # Build tool_call_id -> tool_name map from assistant messages
-    tool_name_map = {}
-    for msg in messages:
-        if msg.get("role") == "assistant":
-            tool_calls = msg.get("tool_calls")
-            if tool_calls:
-                for tc in tool_calls:
-                    fn = tc if isinstance(tc, dict) else tc
-                    tc_id = fn.get("id", "") if isinstance(fn, dict) else getattr(fn, "id", "")
-                    func = fn.get("function", {}) if isinstance(fn, dict) else getattr(fn, "function", None)
-                    if isinstance(func, dict):
-                        name = func.get("name", "unknown")
-                    elif func:
-                        name = getattr(func, "name", "unknown")
-                    else:
-                        name = "unknown"
-                    tool_name_map[tc_id] = name
-
-    to_clear = tool_indices[:-KEEP_RECENT]
-    for idx in to_clear:
-        msg = messages[idx]
-        content = msg.get("content", "")
-        if isinstance(content, str) and len(content) > 100:
-            tool_call_id = msg.get("tool_call_id", "")
-            tool_name = msg.get("name") or tool_name_map.get(tool_call_id, "unknown")
-            msg["content"] = f"[Previous: used {tool_name}]"
-
+    """Layer 1. Keep the last few tool results. Replace older long ones with a short note."""
+    names = {
+        call["id"]: call["function"]["name"]
+        for message in messages
+        if message.get("role") == "assistant"
+        for call in message.get("tool_calls") or []
+    }
+    results = [message for message in messages if message.get("role") == "tool"]
+    for message in results[:-KEEP_RECENT]:
+        if len(message["content"]) > 100:
+            message["content"] = f"[Previous: used {names.get(message['tool_call_id'], 'a tool')}]"
     return messages
 
 
-# -- Layer 2: auto_compact — save transcript + LLM summary --
-
-def auto_compact(messages: list) -> list:
-    """Save full transcript to disk, then ask LLM for a summary."""
+def auto_compact(messages: list, focus: str = "") -> list:
+    """Layers 2 and 3. Save the full chat to disk, then start again from a summary."""
     TRANSCRIPT_DIR.mkdir(exist_ok=True)
-    transcript_path = TRANSCRIPT_DIR / f"transcript_{int(time.time())}.jsonl"
-    with open(transcript_path, "w") as f:
-        for msg in messages:
-            f.write(json.dumps(msg, default=str) + "\n")
-    print(f"[transcript saved: {transcript_path}]")
-    conversation_text = json.dumps(messages, default=str)[:80000]
-    response = completion(
-        model=MODEL,
-        messages=[
-            {"role": "user", "content":
-                "Summarize this conversation for continuity. Include: "
-                "1) What was accomplished, 2) Current state, 3) Key decisions made. "
-                "Be concise but preserve critical details.\n\n" + conversation_text}
-        ],
+    path = TRANSCRIPT_DIR / f"transcript_{time.time_ns()}.jsonl"
+    path.write_text("".join(json.dumps(message, default=str) + "\n" for message in messages))
+    print(f"[transcript saved: {path}]")
+    prompt = (
+        "Sum up this coding session so the work can go on. Say what was done, "
+        "where things stand now, and the key choices made. Keep the details that matter."
     )
-    summary = response.choices[0].message.content or ""
-    return [
-        {"role": "system", "content": SYSTEM},
-        {"role": "user", "content": f"[Conversation compressed. Transcript: {transcript_path}]\n\n{summary}"},
-        {"role": "assistant", "content": "Understood. I have the context from the summary. Continuing."},
-    ]
+    if focus:
+        prompt += f" Pay most attention to: {focus}"
+    chat = json.dumps(messages, default=str)[:80_000]
+    summary = llm.chat(f"{prompt}\n\n{chat}", system="You write short, exact summaries.").text
+    note = f"[Chat compacted. Full transcript: {path}]\n\n{summary}\n\nGo on from here."
+    return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": note}]
 
 
-# -- Tool implementations --
+def safe_path(path: str) -> Path:
+    full = (WORKDIR / path).resolve()
+    if not full.is_relative_to(WORKDIR):
+        raise ValueError(f"Path escapes the work folder: {path}")
+    return full
 
-def safe_path(p: str) -> Path:
-    path = (WORKDIR / p).resolve()
-    if not path.is_relative_to(WORKDIR):
-        raise ValueError(f"Path escapes workspace: {p}")
-    return path
 
 def run_bash(command: str) -> str:
-    dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
-    if any(d in command for d in dangerous):
-        return "Error: Dangerous command blocked"
+    if any(bad in command for bad in ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/sd"]):
+        return "Error: dangerous command blocked."
     try:
-        r = subprocess.run(command, shell=True, cwd=WORKDIR,
-                           capture_output=True, text=True, timeout=120)
-        out = (r.stdout + r.stderr).strip()
-        return out[:50000] if out else "(no output)"
+        done = subprocess.run(
+            command, shell=True, cwd=WORKDIR, capture_output=True, text=True, timeout=120
+        )
     except subprocess.TimeoutExpired:
-        return "Error: Timeout (120s)"
+        return "Error: the command ran for more than 120 seconds."
+    return (done.stdout + done.stderr).strip()[:50_000] or "(no output)"
 
-def run_read(path: str, limit: int = None) -> str:
-    try:
-        lines = safe_path(path).read_text().splitlines()
-        if limit and limit < len(lines):
-            lines = lines[:limit] + [f"... ({len(lines) - limit} more)"]
-        return "\n".join(lines)[:50000]
-    except Exception as e:
-        return f"Error: {e}"
+
+def run_read(path: str, limit: int | None = None) -> str:
+    lines = safe_path(path).read_text().splitlines()
+    if limit and limit < len(lines):
+        lines = lines[:limit] + [f"... ({len(lines) - limit} more lines)"]
+    return "\n".join(lines)[:50_000]
+
 
 def run_write(path: str, content: str) -> str:
-    try:
-        fp = safe_path(path)
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_text(content)
-        return f"Wrote {len(content)} bytes"
-    except Exception as e:
-        return f"Error: {e}"
+    file = safe_path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(content)
+    return f"Wrote {len(content)} characters to {path}"
+
 
 def run_edit(path: str, old_text: str, new_text: str) -> str:
-    try:
-        fp = safe_path(path)
-        content = fp.read_text()
-        if old_text not in content:
-            return f"Error: Text not found in {path}"
-        fp.write_text(content.replace(old_text, new_text, 1))
-        return f"Edited {path}"
-    except Exception as e:
-        return f"Error: {e}"
+    file = safe_path(path)
+    text = file.read_text()
+    if old_text not in text:
+        return f"Error: text not found in {path}"
+    file.write_text(text.replace(old_text, new_text, 1))
+    return f"Edited {path}"
 
 
 TOOL_HANDLERS = {
-    "bash":       lambda **kw: run_bash(kw["command"]),
-    "read_file":  lambda **kw: run_read(kw["path"], kw.get("limit")),
-    "write_file": lambda **kw: run_write(kw["path"], kw["content"]),
-    "edit_file":  lambda **kw: run_edit(kw["path"], kw["old_text"], kw["new_text"]),
-    "compact":    lambda **kw: "Manual compression requested.",
+    "bash": run_bash,
+    "read_file": run_read,
+    "write_file": run_write,
+    "edit_file": run_edit,
 }
 
 
-def _tool(name, desc, props, required=None):
-    t = {"type": "function", "function": {"name": name, "description": desc,
-         "parameters": {"type": "object", "properties": props}}}
-    if required:
-        t["function"]["parameters"]["required"] = required
-    return t
+def function(name: str, description: str, properties: dict, required: list[str]) -> dict:
+    """A tool with some optional inputs. llm.tool makes every input required."""
+    parameters = {"type": "object", "properties": properties, "required": required}
+    spec = {"name": name, "description": description, "parameters": parameters}
+    return {"type": "function", "function": spec}
+
 
 TOOLS = [
-    _tool("bash", "Run a shell command.",
-          {"command": {"type": "string"}}, ["command"]),
-    _tool("read_file", "Read file contents.",
-          {"path": {"type": "string"}, "limit": {"type": "integer"}}, ["path"]),
-    _tool("write_file", "Write content to file.",
-          {"path": {"type": "string"}, "content": {"type": "string"}}, ["path", "content"]),
-    _tool("edit_file", "Replace exact text in file.",
-          {"path": {"type": "string"}, "old_text": {"type": "string"},
-           "new_text": {"type": "string"}}, ["path", "old_text", "new_text"]),
-    _tool("compact", "Trigger manual conversation compression.",
-          {"focus": {"type": "string", "description": "What to preserve in the summary"}}),
+    llm.tool("bash", "Run a shell command.", command={"type": "string"}),
+    function(
+        "read_file",
+        "Read a file. Give limit to read only the first lines.",
+        {"path": {"type": "string"}, "limit": {"type": "integer"}},
+        ["path"],
+    ),
+    llm.tool(
+        "write_file", "Write text to a file.", path={"type": "string"}, content={"type": "string"}
+    ),
+    llm.tool(
+        "edit_file",
+        "Replace exact text in a file.",
+        path={"type": "string"},
+        old_text={"type": "string"},
+        new_text={"type": "string"},
+    ),
+    function(
+        "compact",
+        "Summarize the chat so far to free up room.",
+        {"focus": {"type": "string", "description": "What the summary must keep"}},
+        [],
+    ),
 ]
 
 
-# -- Agent loop with 3-layer compaction --
+def run_tool(name: str, args: dict) -> str:
+    if name not in TOOL_HANDLERS:
+        return f"Unknown tool: {name}"
+    try:
+        return TOOL_HANDLERS[name](**args)
+    except Exception as error:
+        return f"Error: {error}"
 
-def agent_loop(messages: list):
+
+def agent_loop(messages: list) -> str:
     while True:
-        # Layer 1: micro_compact before each LLM call
         micro_compact(messages)
-
-        # Layer 2: auto_compact if token estimate exceeds threshold
         if estimate_tokens(messages) > THRESHOLD:
             print("[auto_compact triggered]")
             messages[:] = auto_compact(messages)
-
-        response = completion(
-            model=MODEL,
-            messages=messages,
-            tools=TOOLS,
-        )
-
-        message = response.choices[0].message
-        messages.append(message.model_dump(exclude_unset=True))
-
-        if not message.tool_calls:
-            return
-
-        manual_compact = False
-        for tc in message.tool_calls:
-            args = json.loads(tc.function.arguments)
-
-            if tc.function.name == "compact":
-                manual_compact = True
-                output = "Compressing..."
+        reply = llm.chat(messages=messages, tools=TOOLS)
+        messages.append(reply.message)
+        if not reply.tool_calls:
+            return reply.text
+        focus = None
+        for call in reply.tool_calls:
+            if call.name == "compact":
+                focus = call.args.get("focus", "")
+                output = "Compacting the chat."
             else:
-                handler = TOOL_HANDLERS.get(tc.function.name)
-                try:
-                    output = handler(**args) if handler else f"Unknown tool: {tc.function.name}"
-                except Exception as e:
-                    output = f"Error: {e}"
-
-            print(f"> {tc.function.name}: {str(output)[:200]}")
-
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tc.id,
-                "name": tc.function.name,
-                "content": str(output),
-            })
-
-        # Layer 3: manual compact triggered by the compact tool
-        if manual_compact:
+                output = run_tool(call.name, call.args)
+            print(f"\033[33m> {call.name}:\033[0m {output[:200]}")
+            messages.append(llm.tool_result(call, output))
+        if focus is not None:
             print("[manual compact]")
-            messages[:] = auto_compact(messages)
+            messages[:] = auto_compact(messages, focus)
 
 
-# -- Main REPL --
-
-def main():
-    print(f"Context Compaction Agent 06 - {WORKDIR}")
-    print("Type 'exit' to quit.\n")
-
+def main() -> None:
     history = [{"role": "system", "content": SYSTEM}]
-
-    # One-shot mode via sys.argv
     if len(sys.argv) > 1:
-        query = " ".join(sys.argv[1:])
-        history.append({"role": "user", "content": query})
-        agent_loop(history)
-        last = history[-1]
-        if isinstance(last, dict):
-            print(last.get("content", ""))
+        history.append({"role": "user", "content": " ".join(sys.argv[1:])})
+        print(agent_loop(history))
         return
-
+    print(f"06 context compaction in {WORKDIR}. Type q to quit.")
     while True:
         try:
-            query = input("\033[36ms06 >> \033[0m")
+            task = input("\033[36m06 >> \033[0m").strip()
         except (EOFError, KeyboardInterrupt):
             break
-        if query.strip().lower() in ("q", "exit", ""):
+        if task.lower() in ("q", "quit", "exit"):
             break
-
-        history.append({"role": "user", "content": query})
-        agent_loop(history)
-
-        # Print assistant response
-        last = history[-1]
-        if isinstance(last, dict):
-            print(last.get("content") or "")
-        print()
+        if task:
+            history.append({"role": "user", "content": task})
+            print(agent_loop(history))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except llm.SetupError as error:
+        sys.exit(str(error))

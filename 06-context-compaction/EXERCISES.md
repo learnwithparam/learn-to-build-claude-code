@@ -1,58 +1,54 @@
-# 06 Exercises — Context Compaction
+# 06 exercises: context compaction
 
-## Exercise 1: Observe Micro Compaction
+## Exercise 1: watch old results shrink
+Goal: see layer 1 at work.
 
-**Goal**: See Layer 1 compression in action.
+1. In `agent_loop`, add `print(messages)` right after the call to `micro_compact`.
+2. Run `make 06-context-compaction` and give it a task with many tool calls.
 
-1. Run the agent: `make 06-context-compaction`
-2. Give it a task that requires many tool calls:
-   ```
-   >> list all Python files in this project, read the first 10 lines of each
-   ```
-3. After 5+ tool calls, look at the conversation. Notice how old tool results show `[Previous: used read_file]` instead of full content.
-4. The agent still works correctly despite the shortened history.
+```text
+>> list the Python files here and read the first 10 lines of each
+```
 
-**Checkpoint**: You understand that micro compaction silently trims old results without affecting current behavior.
+3. After five or more tool calls, look at the printed chat.
 
----
+Check: older long results read `[Previous: used read_file]`. The last three are whole. The agent still did the task.
 
-## Exercise 2: Trigger Auto Compaction
+## Exercise 2: make the summary fire
+Goal: see layer 2 at work.
 
-**Goal**: Force Layer 2 compression to fire.
+1. Set `THRESHOLD = 2000` in `agent.py`.
+2. Run the agent and give it a task that reads a lot.
 
-1. Lower the `THRESHOLD` constant from `50000` to `5000` in `agent.py`
-2. Run the agent and give it a multi-step task:
-   ```
-   >> explore this entire project structure, read every README, and summarize what you find
-   ```
-3. Watch for the `[auto_compact triggered]` message
-4. Check the `.transcripts/` directory — you should see a saved transcript file
-5. After compression, the agent continues with a summarized context
+```text
+>> read every README in this folder and tell me what each one is about
+```
 
-**Checkpoint**: The agent seamlessly continues after compression. The transcript file preserves the full original conversation.
+3. Watch for `[auto_compact triggered]`.
+4. Open the `.transcripts/` folder and read the file there.
 
----
+Check: the agent went on with the task after the summary. The transcript holds the full chat from before.
 
-## Exercise 3: Use the Manual Compact Tool
+## Exercise 3: ask for a compact
+Goal: see layer 3 at work.
 
-**Goal**: Understand when manual compression is useful.
+1. Set `THRESHOLD` back to `50_000`.
+2. Do some work with the agent first. Then type this.
 
-1. Run the agent and do some exploration work
-2. Then type: `compress the conversation and focus on what we learned about the project structure`
-3. The model should call the `compact` tool
-4. Observe how the summary preserves the information you asked for
+```text
+>> compact the chat and keep what we learned about the folder layout
+```
 
-**Checkpoint**: The model can strategically decide when to compress and what to preserve.
+3. Watch for a `> compact:` line, then `[manual compact]`.
 
----
+Check: the model called the tool itself. Ask it about the folder layout. It can still answer from the summary.
 
-## Exercise 4: Customize the Compression Strategy
+## Exercise 4: tune the layers
+Goal: change how hard the agent forgets.
 
-**Goal**: Modify the compression pipeline.
+1. Set `KEEP_RECENT = 1`. Now only the last result stays whole.
+2. After each model reply, print `[tokens: ~{estimate_tokens(messages)}]`.
+3. Add a line to the summary prompt in `auto_compact`. Ask it to list every file the agent changed.
+4. Run one long task before and after your changes. Compare the token counts.
 
-1. Change `KEEP_RECENT` from 3 to 1 — more aggressive micro compaction
-2. Add a token counter display: after each turn, print `[tokens: ~{estimate_tokens(messages)}]`
-3. Modify `auto_compact` to include task-specific context in the summary prompt
-4. Test with a long session and compare behavior before and after changes
-
-**Checkpoint**: You can tune the compression pipeline for different use cases — aggressive for long tasks, conservative for precision work.
+Check: you can explain when you would forget more, and when you would keep more.

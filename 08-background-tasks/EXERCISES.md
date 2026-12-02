@@ -1,56 +1,50 @@
-# 08 Exercises — Background Tasks
+# 08 exercises: background tasks
 
-## Exercise 1: Run Parallel Commands
+## Exercise 1: run commands side by side
+Goal: see three commands run at once.
 
-**Goal**: See background execution in action.
+1. Run `make 08-background-tasks`.
+2. Ask for three slow commands in the background.
 
-1. Run the agent: `make 08-background-tasks`
-2. Ask it to run multiple commands in parallel:
-   ```
-   >> run these three commands in the background: "sleep 3 && echo done1", "sleep 2 && echo done2", "sleep 1 && echo done3"
-   ```
-3. Observe that all three start immediately
-4. Ask the agent to check on the tasks — the shortest should finish first
-5. Notice how results appear in the conversation as background notifications
+```text
+>> run these three in the background: "sleep 3 && echo done1", "sleep 2 && echo done2", "sleep 1 && echo done3"
+```
 
-**Checkpoint**: Commands run concurrently. The agent doesn't wait for each one.
+3. Watch the three `> background_run:` lines. They come one right after the other.
+4. Ask the agent to check on the tasks.
 
----
+Check: all three started at once. The shortest one ended first.
 
-## Exercise 2: Observe the Drain Pattern
+## Exercise 2: see the drain step
+Goal: learn when a note reaches the model.
 
-**Goal**: Understand when background results are injected.
+1. Ask for one long command in the background.
 
-1. Start a long background task: `background_run("sleep 5 && echo LONG_DONE")`
-2. Immediately ask the agent a question (it should respond without waiting)
-3. After 5 seconds, ask another question — the background result should appear
-4. Look for the `<background-results>` tag in the conversation
+```text
+>> run "sleep 5 && echo LONG_DONE" in the background
+```
 
-**Checkpoint**: Background results appear between turns, not interrupting the current response.
+2. Ask a quick question right away. The agent answers without a wait.
+3. Wait a little over five seconds. Ask another question.
+4. Add `print(messages[-1])` right after the drain step, to see the note when it lands.
 
----
+Check: the `<background-results>` note with `LONG_DONE` came in at the start of a turn, not in the middle of one.
 
-## Exercise 3: Add a Progress Callback
+## Exercise 3: show progress
+Goal: let the model see how long a task has run.
 
-**Goal**: Extend BackgroundManager with progress tracking.
+1. In `run`, save the start time in the task with `time.time()`.
+2. In `check`, show the seconds since the start for each running task.
+3. Start a long command and check it a few times.
 
-1. Modify `_execute` to periodically update a progress field:
-   - Track elapsed time and estimated completion
-   - Update `self.tasks[task_id]["progress"]` every second
-2. Add a `check_progress` tool that shows real-time progress
-3. Test with a long-running command and poll progress
+Check: the seconds go up while the task runs.
 
-**Checkpoint**: You can monitor background task progress without waiting for completion.
+## Exercise 4: cancel a task
+Goal: stop a background command early.
 
----
+1. In `_execute`, use `subprocess.Popen` in place of `subprocess.run`. Keep the process in the task.
+2. Add a `cancel_background` tool that calls `process.kill()`.
+3. Put a `cancelled` note in the queue when you kill one.
+4. Start `sleep 30` in the background, then cancel it.
 
-## Exercise 4: Add Task Cancellation
-
-**Goal**: Implement background task cancellation.
-
-1. Store the `subprocess.Popen` object instead of using `subprocess.run`
-2. Add a `cancel_background` tool that calls `process.kill()`
-3. Update the notification queue to report cancellations
-4. Test: start a `sleep 30` background task, then cancel it
-
-**Checkpoint**: Background tasks can be stopped mid-execution without killing the agent.
+Check: the task stops, and the agent keeps working.
