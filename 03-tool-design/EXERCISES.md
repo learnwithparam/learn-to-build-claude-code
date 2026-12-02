@@ -1,76 +1,64 @@
-# 03 Exercises — Tool Design
+# 03 exercises: tool design
 
-## Exercise 1: Add a `grep_file` Tool
+## Exercise 1: add a `grep_file` tool
+Goal: design and build a new tool.
 
-**Goal**: Design and implement a new tool.
+1. Add a fifth tool to `TOOLS`.
 
-1. Add a 5th tool called `grep_file` with this schema:
-   ```python
-   {
-       "type": "function",
-       "function": {
-           "name": "grep_file",
-           "description": "Search for a pattern in a file. Returns matching lines.",
-           "parameters": {
-               "type": "object",
-               "properties": {
-                   "path": {"type": "string", "description": "File to search"},
-                   "pattern": {"type": "string", "description": "Text pattern to find"}
-               },
-               "required": ["path", "pattern"]
-           }
-       }
-   }
-   ```
-2. Implement `run_grep(path, pattern)` using Python's string matching
-3. Add it to `execute_tool()`
-4. Test: ask the agent to "find all functions in agent.py"
+```python
+llm.tool(
+    "grep_file",
+    "Find the lines in a file that hold some text.",
+    path={"type": "string", "description": "File to search"},
+    pattern={"type": "string", "description": "Text to find"},
+)
+```
 
-**Checkpoint**: The agent should automatically choose `grep_file` when searching file content instead of using `bash grep`.
+2. Write `run_grep(path, pattern)`. Use `safe_path`, read the lines, and keep the ones that hold `pattern`.
+3. Add it to `TOOL_HANDLERS`.
+4. Ask the agent: `find every function in agent.py`.
 
----
+Check: the agent picks `grep_file` over `bash` with `grep`. If it does not, make the tool text clearer.
 
-## Exercise 2: Change Agent Personality
+## Exercise 2: change the agent's style
+Goal: see how the system prompt shapes what the agent does.
 
-**Goal**: Understand how the system prompt controls behavior.
+1. Change `SYSTEM` to one of these.
+   - Careful: "Before each step, say what you will do."
+   - Chatty: "Explain why you chose each tool."
+   - Short: "Use as few tool calls as you can."
+2. Give each one the same task: `add a LICENSE file for the MIT license`.
+3. Compare. How many tool calls? In what order? How much talk?
 
-1. Change the system prompt to one of these:
-   - **Cautious agent**: "Always explain what you're about to do before doing it. Ask for confirmation before writing files."
-   - **Verbose agent**: "Show your reasoning step by step. Explain each tool choice."
-   - **Minimal agent**: "Use the fewest possible tool calls. Combine operations when possible."
-2. Run the same task with each personality: `"Add a LICENSE file for MIT license"`
-3. Compare: how many tool calls? What order? What explanation style?
+Check: same code, same tools, a new style. Only the prompt changed.
 
-**Checkpoint**: Same code, same tools, dramatically different behavior — just from the prompt.
+## Exercise 3: handle big files
+Goal: make `read_file` safe for large files.
 
----
+1. The model does not always pass `limit`. Change `run_read` so it helps on its own.
+   - Count the lines first.
+   - Over 200 lines, return the first 50, a line that says how many were skipped, then the last 20.
+2. Make a big file: `python -c "for i in range(1000): print(f'line {i}')" > big.txt`.
+3. Ask the agent to read `big.txt`.
 
-## Exercise 3: Handle Large Files
+Check: the agent gets the top and the end, not all 1,000 lines.
 
-**Goal**: Improve the `read_file` tool for real-world use.
+## Exercise 4: colors for each kind of line
+Goal: make the output easy to scan.
 
-1. Current `read_file` has a `limit` parameter but the model doesn't always use it
-2. Modify the tool to:
-   - Count lines before reading
-   - If > 200 lines, automatically return first 50 + last 20 + a summary
-   - Print a warning: `"Large file (N lines). Showing head + tail."`
-3. Test with a large file: create one with `python -c "for i in range(1000): print(f'line {i}')" > big.txt`
+1. Use these codes: yellow `\033[33m`, green `\033[32m`, red `\033[31m`, cyan `\033[36m`, reset `\033[0m`.
+2. Print the tool name in cyan, a good result in green, and any result that starts with `Error` in red.
+3. Print `thinking...` before each `llm.chat` call.
 
-**Checkpoint**: The agent gracefully handles large files without overwhelming its context window.
+Check: you can tell tools, results and errors apart at a glance.
 
----
+## Exercise 5: tune the permission gate
+Goal: decide what counts as risky.
 
-## Exercise 4: Add Colored Output
+1. In a throwaway folder, run `make 03-tool-design`.
+2. Ask: `make a.txt, then rename it to b.txt`. Answer `n` at the prompt.
+3. Watch what the model does with `Denied by the user.` Does it ask you, stop, or try another way?
+4. Add a pattern to `RISKY` for a command you would want to see first, such as `git commit` or `docker`.
+5. Find one harmful command that gets past every pattern. Write down why.
 
-**Goal**: Make the agent output more readable.
-
-1. Add ANSI color formatting:
-   - 🟡 Yellow for bash commands: `\033[33m`
-   - 🟢 Green for success: `\033[32m`
-   - 🔴 Red for errors: `\033[31m`
-   - 🔵 Cyan for tool names: `\033[36m`
-   - Reset: `\033[0m`
-2. Color-code each tool call's output
-3. Add a "thinking..." indicator when waiting for the model
-
-**Checkpoint**: The agent output should be easy to scan visually, with clear distinction between commands, results, and errors.
+Check: a no comes back to the model as a tool result, and the loop goes on. You can say why a pattern list helps but cannot catch everything.

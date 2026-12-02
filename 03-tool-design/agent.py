@@ -1,323 +1,197 @@
-#!/usr/bin/env python3
-"""
-03: Tool Design — The 4 Essential Tools
+"""03: Tool design. Four tools, safe paths, and a gate that asks before a risky command.
 
-Core Philosophy: "The Model IS the Agent"
-=========================================
-Strip away the CLI polish, progress bars, and permission systems. What remains
-is surprisingly simple: a LOOP that lets the model call tools until done.
-
-The Four Essential Tools:
-------------------------
-Claude Code has ~20 tools. But these 4 cover 90% of use cases:
-
-    | Tool       | Purpose              | Example                    |
-    |------------|----------------------|----------------------------|
-    | bash       | Run any command      | npm install, git status    |
-    | read_file  | Read file contents   | View src/index.ts          |
-    | write_file | Create/overwrite     | Create README.md           |
-    | edit_file  | Surgical changes     | Replace a function         |
-
-Usage:
+Run it:
     uv run python 03-tool-design/agent.py
+    uv run python 03-tool-design/agent.py "make notes.txt that lists three fruits"
+
+Set AGENT_AUTO_APPROVE=1 to say yes to every risky command without a question.
 """
-import json
+
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
-from dotenv import load_dotenv
-from litellm import completion
-
-load_dotenv(override=True)
-
-# =============================================================================
-# Configuration
-# =============================================================================
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import llm  # noqa: E402
 
 WORKDIR = Path.cwd()
-MODEL = os.getenv("MODEL_ID", "anthropic/claude-3-5-sonnet-20241022")
-os.environ.setdefault("LITELLM_LOG", "ERROR")
-
-
-# =============================================================================
-# Tool Definitions (OpenAI JSON Schema)
-# =============================================================================
 
 TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "bash",
-            "description": "Run a shell command. Use for: ls, find, grep, git, npm, python, etc.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {
-                        "type": "string",
-                        "description": "The shell command to execute"
-                    }
-                },
-                "required": ["command"]
-            }
-        }
-    },
+    llm.tool(
+        "bash",
+        "Run a shell command. Use it for ls, find, grep, git, python and tests.",
+        command={"type": "string", "description": "The shell command to run"},
+    ),
     {
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read file contents. Returns UTF-8 text.",
+            "description": "Read a text file. Pass limit to read only the first lines.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Relative path to the file"
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Max lines to read (default: all)"
-                    }
+                    "path": {"type": "string", "description": "Path inside the work folder"},
+                    "limit": {"type": "integer", "description": "Most lines to read. Leave out for all."},
                 },
-                "required": ["path"]
-            }
-        }
+                "required": ["path"],
+            },
+        },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "write_file",
-            "description": "Write content to a file. Creates parent directories if needed.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Relative path for the file"
-                    },
-                    "content": {
-                        "type": "string",
-                        "description": "Content to write"
-                    }
-                },
-                "required": ["path", "content"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "edit_file",
-            "description": "Replace exact text in a file. Use for surgical edits.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Relative path to the file"
-                    },
-                    "old_text": {
-                        "type": "string",
-                        "description": "Exact text to find (must match precisely)"
-                    },
-                    "new_text": {
-                        "type": "string",
-                        "description": "Replacement text"
-                    }
-                },
-                "required": ["path", "old_text", "new_text"]
-            }
-        }
-    }
+    llm.tool(
+        "write_file",
+        "Write a whole file. Makes missing folders. Replaces the file if it exists.",
+        path={"type": "string", "description": "Path inside the work folder"},
+        content={"type": "string", "description": "The full text of the file"},
+    ),
+    llm.tool(
+        "edit_file",
+        "Replace one exact piece of text in a file. Use it for small changes.",
+        path={"type": "string", "description": "Path inside the work folder"},
+        old_text={"type": "string", "description": "Text to find. It must match exactly."},
+        new_text={"type": "string", "description": "Text to put in its place"},
+    ),
+]
+
+SYSTEM = f"""You are a coding agent in {WORKDIR}.
+
+Loop: think briefly, use tools, report back.
+
+Rules:
+- Act with tools. Do not only explain.
+- Never guess a file path. Look with ls or find first.
+- Make the smallest change that does the job.
+- When you finish, say what changed.
+- If the user denies a command, do not try to get around it. Ask or stop."""
+
+BLOCKED = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
+
+RISKY = [
+    r"\brm\b",
+    r"\bmv\b",
+    r"\bgit\s+push\b",
+    r"\bgit\s+reset\s+--hard\b",
+    r"\bchmod\b",
+    r"\b(curl|wget)\b.*\|\s*(sudo\s+)?(ba|z)?sh\b",
+    r"\b(pip3?|npm)\s+install\b",
 ]
 
 
-# =============================================================================
-# System Prompt
-# =============================================================================
-
-SYSTEM_PROMPT = f"""You are a coding agent at {WORKDIR}.
-
-Loop: think briefly -> use tools -> report results.
-
-Rules:
-- Prefer tools over prose. Act, don't just explain.
-- Never invent file paths. Use bash ls/find first if unsure.
-- Make minimal changes. Don't over-engineer.
-- After finishing, summarize what changed."""
+def is_risky(command: str) -> bool:
+    return any(re.search(pattern, command) for pattern in RISKY)
 
 
-# =============================================================================
-# Tool Implementations
-# =============================================================================
+def ask_permission(command: str) -> bool:
+    """Ask the user before a risky command. Anything but y or yes is a no."""
+    if os.getenv("AGENT_AUTO_APPROVE") == "1":
+        print(f"\033[31mAuto-approved (AGENT_AUTO_APPROVE=1):\033[0m {command}")
+        return True
+    print(f"\033[31mThe agent wants to run:\033[0m {command}")
+    try:
+        answer = input("Run this? [y/N] ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
 
-def safe_path(p: str) -> Path:
-    """Ensure path stays within workspace (security measure)."""
-    path = (WORKDIR / p).resolve()
-    if not path.is_relative_to(WORKDIR):
-        raise ValueError(f"Path escapes workspace: {p}")
-    return path
+
+def safe_path(path: str) -> Path:
+    """Turn a path into a full path, and refuse one that leaves the work folder."""
+    full = (WORKDIR / path).resolve()
+    if not full.is_relative_to(WORKDIR.resolve()):
+        raise ValueError(f"Path leaves the work folder: {path}")
+    return full
 
 
 def run_bash(command: str) -> str:
-    """Execute shell command with safety checks."""
-    dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
-    if any(d in command for d in dangerous):
-        return "Error: Dangerous command blocked"
-
+    if any(bad in command for bad in BLOCKED):
+        return "Error: this command is blocked."
+    if is_risky(command) and not ask_permission(command):
+        return "Denied by the user."
     try:
-        result = subprocess.run(
-            command,
-            shell=True,
-            cwd=WORKDIR,
-            capture_output=True,
-            text=True,
-            timeout=60
+        done = subprocess.run(
+            command, shell=True, cwd=WORKDIR, capture_output=True, text=True, timeout=60
         )
-        output = (result.stdout + result.stderr).strip()
-        return output[:50000] if output else "(no output)"
     except subprocess.TimeoutExpired:
-        return "Error: Command timed out (60s)"
-    except Exception as e:
-        return f"Error: {e}"
+        return "Error: the command ran for more than 60 seconds."
+    return (done.stdout + done.stderr).strip()[:50_000] or "(no output)"
 
 
-def run_read(path: str, limit: int = None) -> str:
-    """Read file contents with optional line limit."""
-    try:
-        text = safe_path(path).read_text()
-        lines = text.splitlines()
-
-        if limit and limit < len(lines):
-            lines = lines[:limit]
-            lines.append(f"... ({len(text.splitlines()) - limit} more lines)")
-
-        return "\n".join(lines)[:50000]
-    except Exception as e:
-        return f"Error: {e}"
+def run_read(path: str, limit: int | None = None) -> str:
+    lines = safe_path(path).read_text().splitlines()
+    if limit and limit < len(lines):
+        lines = lines[:limit] + [f"... ({len(lines) - limit} more lines)"]
+    return "\n".join(lines)[:50_000]
 
 
 def run_write(path: str, content: str) -> str:
-    """Write content to file, creating parent directories if needed."""
-    try:
-        fp = safe_path(path)
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_text(content)
-        return f"Wrote {len(content)} bytes to {path}"
-    except Exception as e:
-        return f"Error: {e}"
+    file = safe_path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(content)
+    return f"Wrote {len(content)} characters to {path}"
 
 
 def run_edit(path: str, old_text: str, new_text: str) -> str:
-    """Replace exact text in a file (surgical edit)."""
+    file = safe_path(path)
+    text = file.read_text()
+    if old_text not in text:
+        return f"Error: text not found in {path}"
+    file.write_text(text.replace(old_text, new_text, 1))
+    return f"Edited {path}"
+
+
+TOOL_HANDLERS = {
+    "bash": run_bash,
+    "read_file": run_read,
+    "write_file": run_write,
+    "edit_file": run_edit,
+}
+
+
+def run_tool(name: str, args: dict) -> str:
+    """Run one tool. A mistake becomes text the model can read and fix."""
+    if name not in TOOL_HANDLERS:
+        return f"Error: unknown tool {name}"
     try:
-        fp = safe_path(path)
-        content = fp.read_text()
-
-        if old_text not in content:
-            return f"Error: Text not found in {path}"
-
-        new_content = content.replace(old_text, new_text, 1)
-        fp.write_text(new_content)
-        return f"Edited {path}"
-    except Exception as e:
-        return f"Error: {e}"
+        return TOOL_HANDLERS[name](**args)
+    except Exception as error:
+        return f"Error: {error}"
 
 
-def execute_tool(name: str, args: dict) -> str:
-    """Dispatch tool call to the appropriate implementation."""
-    if name == "bash":
-        return run_bash(args["command"])
-    if name == "read_file":
-        return run_read(args["path"], args.get("limit"))
-    if name == "write_file":
-        return run_write(args["path"], args["content"])
-    if name == "edit_file":
-        return run_edit(args["path"], args["old_text"], args["new_text"])
-    return f"Unknown tool: {name}"
-
-
-# =============================================================================
-# The Agent Loop
-# =============================================================================
-
-def agent_loop(messages: list) -> list:
-    """
-    The complete agent in one function using litellm.
-    Pattern: model -> tools -> results -> continue
-    """
+def agent_loop(messages: list) -> str:
     while True:
-        # Call the model
-        response = completion(
-            model=MODEL,
-            messages=messages,
-            tools=TOOLS,
-        )
-
-        message = response.choices[0].message
-        
-        # Save model message to history
-        messages.append(message.model_dump(exclude_unset=True))
-        
-        if message.content:
-            print(f"\033[32m{message.content}\033[0m")
-
-        # If no tool calls, we're done
-        if not message.tool_calls:
-            return messages
-
-        # Execute all requested tools
-        for tool_call in message.tool_calls:
-            print(f"\n> {tool_call.function.name}: {tool_call.function.arguments}")
-
-            # Parse arguments
-            try:
-                args = json.loads(tool_call.function.arguments)
-                output = execute_tool(tool_call.function.name, args)
-            except Exception as e:
-                output = f"Invalid tool arguments: {e}"
-
-            preview = output[:200] + "..." if len(output) > 200 else output
-            print(f"  {preview}")
-
-            # Send tool result back
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "name": tool_call.function.name,
-                "content": str(output)
-            })
+        reply = llm.chat(messages=messages, tools=TOOLS)
+        messages.append(reply.message)
+        if not reply.tool_calls:
+            return reply.text
+        for call in reply.tool_calls:
+            print(f"\033[33m> {call.name}\033[0m {call.args}")
+            output = run_tool(call.name, call.args)
+            print(f"  {output[:200]}")
+            messages.append(llm.tool_result(call, output))
 
 
-# =============================================================================
-# Main REPL
-# =============================================================================
-
-def main():
-    print(f"Tool Design 03 - {WORKDIR}")
-    print("Type 'exit' to quit.\n")
-
-    history = [{"role": "system", "content": SYSTEM_PROMPT}]
-
+def main() -> None:
+    history = [{"role": "system", "content": SYSTEM}]
+    if len(sys.argv) > 1:
+        history.append({"role": "user", "content": " ".join(sys.argv[1:])})
+        print(agent_loop(history))
+        return
+    print(f"03 tool design in {WORKDIR}. Type q to quit.")
     while True:
         try:
-            user_input = input("\033[36m>> \033[0m").strip()
+            task = input("\033[36m>> \033[0m").strip()
         except (EOFError, KeyboardInterrupt):
             break
-
-        if not user_input or user_input.lower() in ("exit", "quit", "q"):
+        if task.lower() in ("q", "quit", "exit"):
             break
-
-        history.append({"role": "user", "content": user_input})
-
-        try:
-            agent_loop(history)
-        except Exception as e:
-            print(f"Error: {e}")
-
-        print()
+        if task:
+            history.append({"role": "user", "content": task})
+            print(agent_loop(history))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except llm.SetupError as error:
+        sys.exit(str(error))

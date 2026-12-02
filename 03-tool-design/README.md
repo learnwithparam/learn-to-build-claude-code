@@ -1,63 +1,72 @@
-# 03: Tool Design — The 4-Tool Agent
+# 03: Tool design
 
-> **Key Insight**: The model IS the agent. Code just provides tools and runs the loop.
+> Key idea: the model is the agent. Your code gives it good tools, keeps it in its folder, and asks you before a risky step.
 
-## What You'll Learn
+## What you will learn
+- Four tools that cover most coding work: `bash`, `read_file`, `write_file` and `edit_file`.
+- How to design a tool. The model sees only the name, the short text and the inputs.
+- Path safety. The file tools cannot leave the work folder.
+- A permission gate. The agent asks you before it runs a risky shell command.
 
-- The **four essential tools** that cover 90% of coding tasks
-- **Tool design** — how to give AI models real-world capabilities
-- **Path safety** — preventing the agent from escaping the workspace
-- **Separation of concerns** — tool definitions vs implementations vs agent loop
+## Before you start
+- You finished [02: Bash agent](../02-bash-agent/README.md).
+- You ran `make setup` and put your key in `.env`.
 
-## Prerequisites
-
-- Completed [02: Bash Agent](../02-bash-agent/README.md)
-- Understand the one-tool agent pattern
-
-## How to Run
+## Run it
 
 ```bash
 make 03-tool-design
-# or
-uv run python 03-tool-design/agent.py
 ```
 
-## What's New vs Beginner
+Expect: `03 tool design in <your folder>. Type q to quit.` Then type a task, such as `make notes.txt that lists three fruits`.
 
-| Feature | Beginner | Intermediate |
-|---------|----------|--------------|
-| Tools | 1 (bash) | 4 (bash, read, write, edit) |
-| File ops | Via bash | Native tools |
-| Safety | Minimal | Path validation |
-| Edit precision | bash sed | Exact string match |
+Now try a task that needs a risky command. Do it in a throwaway folder.
 
-## The Four Essential Tools
-
-```
-bash       → Run any command (git, npm, python)
-read_file  → Read file contents with line limits
-write_file → Create/overwrite files
-edit_file  → Surgical text replacement
+```text
+>> delete notes.txt
 ```
 
-With these 4 tools, the model can do everything Claude Code does for 90% of tasks.
+Expect: a red line `The agent wants to run: rm notes.txt` (or a close command), then `Run this? [y/N]`. Type `n` and the agent is told `Denied by the user.`
 
-## Key Concept: Tool Design
+To say yes to every risky command, set the flag. Only do this in a throwaway folder.
 
-Each tool has:
-1. **A name** — how the model refers to it
-2. **A description** — what the model reads to decide when to use it
-3. **An input schema** — structured parameters for reliable calling
-4. **An implementation** — the actual Python function
+```bash
+AGENT_AUTO_APPROVE=1 uv run python 03-tool-design/agent.py "delete notes.txt"
+```
 
-The model never sees the implementation — only the schema and description.
+Expect: a red `Auto-approved (AGENT_AUTO_APPROVE=1):` line, then the command runs with no question.
+
+## What to watch
+1. Each tool call prints in yellow with its name and inputs. Watch the model pick `edit_file` for a small change.
+2. Ask it to read `../../etc/passwd`. The tool sends back an error, not the file.
+3. Ask for a risky step, such as `rm`, `git push` or `pip install`. The agent stops and asks you first.
+
+## The idea in one picture
+
+```text
+model -> tool call
+           |
+           +- read_file / write_file / edit_file -> safe_path -> file
+           |
+           +- bash -> blocked?  -> "Error: this command is blocked."
+                   -> risky?    -> ask you -> no  -> "Denied by the user."
+                                           -> yes -> run
+                   -> otherwise -> run
+           |
+         result -> model
+```
+
+A no is not a crash. It is a tool result, so the model reads it and goes on.
 
 ## Files
+| File | What it holds |
+| --- | --- |
+| [agent.py](./agent.py) | Four tools, path safety, the permission gate and the loop |
+| [GUIDE.md](./GUIDE.md) | A slower walk through the code |
+| [EXERCISES.md](./EXERCISES.md) | Five things to try |
 
-| File | Lines | Description |
-|------|-------|-------------|
-| [`agent.py`](./agent.py) | ~270 | 4-tool agent with path safety |
+## Where to go next
+Next: [04: Structured planning](../04-structured-planning/README.md).
 
-## Next Module
-
-Ready for structured planning? → [04: Structured Planning](../04-structured-planning/README.md)
+### In the real Claude Code
+Claude Code has the same kinds of tools. It runs shell commands, and it reads, writes, edits and searches files. By default it asks before it runs most shell commands or edits files, like the gate here. Permission rules and permission modes in your settings files change what it asks about. Read the [settings docs](https://code.claude.com/docs/en/settings) to set your own rules.

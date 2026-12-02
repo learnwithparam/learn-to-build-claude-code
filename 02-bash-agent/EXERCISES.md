@@ -1,47 +1,42 @@
-# 02 Exercises — Bash Agent
+# 02 exercises: the bash agent
 
-## Exercise 1: Trace the Loop
+## Exercise 1: trace the loop
+Goal: follow one task through the loop.
 
-**Goal**: Follow the execution flow step by step.
+1. Run `make 02-bash-agent`.
+2. Ask: `make test.py with a hello world program, then run it`.
+3. On paper, write down each pass of the loop.
+   - How many times did the loop call the model?
+   - Which messages did `history` gain after each pass?
+   - On which pass did `reply.tool_calls` come back empty?
 
-1. Run the agent: `make beginner`
-2. Ask: `"Create a file called test.py with a hello world program, then run it"`
-3. On paper, trace:
-   - How many times did the loop execute?
-   - What was in `history` after each iteration?
-   - When did `stop_reason` change from `"tool_use"` to something else?
+Check: each pass is the same. Model call, tool runs, results go back. It ends when the reply has no `tool_calls`.
 
-**Checkpoint**: You should understand that each loop iteration is: model call → tool execution → append results.
+## Exercise 2: add a safety check
+Goal: stop a harmful command before it runs.
 
----
+1. Add a check at the top of `bash`.
 
-## Exercise 2: Add a Safety Check
+```python
+blocked = ["rm -rf", "sudo", "shutdown", "> /dev/"]
+if any(word in command for word in blocked):
+    return "Error: this command is blocked."
+```
 
-**Goal**: Prevent dangerous commands.
+2. In a throwaway folder, ask: `delete every file in this folder with rm -rf`.
+3. Watch the yellow `$` line and the answer.
 
-1. Add a safety check before `subprocess.run()`:
-   ```python
-   dangerous = ["rm -rf", "sudo", "shutdown", "> /dev/"]
-   if any(d in cmd for d in dangerous):
-       output = "Error: Dangerous command blocked"
-   ```
-2. Test it: `"delete all files in the root directory"`
-3. Verify the agent is blocked
+Check: the blocked command never runs, and the model reads the error. Safe commands still work. Module 03 builds a better version of this check.
 
-**Checkpoint**: The agent should refuse dangerous commands but still work for safe ones.
+## Exercise 3: start a subagent
+Goal: see that a subagent starts with an empty chat.
 
----
+1. Run `make 02-bash-agent`.
+2. Ask three or four questions about the files here.
+3. Now ask: `use a subagent to count the lines of Python code in this folder`.
+4. Watch for these things.
+   - The yellow `$` line runs `agent.py` with a task.
+   - The subagent does not know your earlier questions.
+   - Only its short answer comes back.
 
-## Exercise 3: Spawn a Subagent
-
-**Goal**: See context isolation in action.
-
-1. Run the agent: `make beginner`
-2. Have a conversation about the project files (ask 3-4 questions)
-3. Now ask: `"Spawn a subagent to count the total lines of Python code in this project"`
-4. Observe:
-   - The subagent doesn't know about your previous conversation
-   - It starts fresh and returns only a summary
-   - The parent agent's history stays clean
-
-**Checkpoint**: You should see the subagent's bash command appear, execute, and return a clean summary while your main conversation continues uninterrupted.
+Check: the parent chat goes on as before. It holds one tool result from the subagent, not every command the subagent ran.
