@@ -1,129 +1,108 @@
 ---
 name: agent-builder
-description: |
-  Design and build AI agents for any domain. Use when users:
-  (1) ask to "create an agent", "build an assistant", or "design an AI system"
-  (2) want to understand agent architecture, agentic patterns, or autonomous AI
-  (3) need help with capabilities, subagents, planning, or skill mechanisms
-  (4) ask about Claude Code, Cursor, or similar agent internals
-  (5) want to build agents for business, research, creative, or operational tasks
-  Keywords: agent, assistant, autonomous, workflow, tool use, multi-step, orchestration
+description: Design and build an AI agent for any job. Use it when someone asks to make an agent or wants to know how agents work inside.
 ---
 
-# Agent Builder
+# Agent builder
 
-Build AI agents for any domain - customer service, research, operations, creative work, or specialized business processes.
+Use this skill to plan and build an agent. It can be for code, support, research or any other job.
 
-## The Core Philosophy
+## The core idea
 
-> **The model already knows how to be an agent. Your job is to get out of the way.**
+> The model already knows how to act. Your code gives it the chance.
 
-An agent is not complex engineering. It's a simple loop that invites the model to act:
+An agent is a loop. Each turn, the model sees the chat and the tools. It picks one of two moves.
 
 ```
 LOOP:
-  Model sees: context + available capabilities
-  Model decides: act or respond
-  If act: execute capability, add result, continue
-  If respond: return to user
+  the model sees the chat and the tools
+  it asks for a tool, or it answers
+  tool:   your code runs it, adds the result, and loops
+  answer: the loop ends and the user gets the text
 ```
 
-**That's it.** The magic isn't in the code - it's in the model. Your code just provides the opportunity.
+The loop is small. The smart part is the model.
 
-## The Three Elements
+## The three parts
 
-### 1. Capabilities (What can it DO?)
+### 1. Tools: what can it do?
 
-Atomic actions the agent can perform: search, read, create, send, query, modify.
+A tool is one small action. It can search, read, write, send or ask.
 
-**Design principle**: Start with 3-5 capabilities. Add more only when the agent consistently fails because a capability is missing.
+Start with three to five tools. Add one more only when the agent keeps failing for lack of it.
 
-### 2. Knowledge (What does it KNOW?)
+### 2. Knowledge: what does it know?
 
-Domain expertise injected on-demand: policies, workflows, best practices, schemas.
+This is the know-how for one field. Think of rules, steps, good habits and data shapes.
 
-**Design principle**: Make knowledge available, not mandatory. Load it when relevant, not upfront.
+Keep it close at hand, not in every prompt. Load it when the task needs it.
 
-### 3. Context (What has happened?)
+### 3. Context: what has happened?
 
-The conversation history - the thread connecting actions into coherent behavior.
+The context is the chat so far. It ties each step to the last one.
 
-**Design principle**: Context is precious. Isolate noisy subtasks. Truncate verbose outputs. Protect clarity.
+Guard it well. Send noisy side jobs to a child agent. Cut long tool output short.
 
-## Agent Design Thinking
+## Plan before you build
 
-Before building, understand:
+Answer these first:
 
-- **Purpose**: What should this agent accomplish?
-- **Domain**: What world does it operate in? (customer service, research, operations, creative...)
-- **Capabilities**: What 3-5 actions are essential?
-- **Knowledge**: What expertise does it need access to?
-- **Trust**: What decisions can you delegate to the model?
+- **Goal**: what should the agent get done?
+- **Field**: where does it work? Support, research, ops or art?
+- **Tools**: which three to five actions does it need?
+- **Knowledge**: what must it know, and when?
+- **Trust**: which calls can you leave to the model?
 
-**CRITICAL**: Trust the model. Don't over-engineer. Don't pre-specify workflows. Give it capabilities and let it reason.
+Trust the model. Do not write out every step for it. Give it tools and let it think.
 
-## Progressive Complexity
+## Grow it one step at a time
 
-Start simple. Add complexity only when real usage reveals the need:
+Add a part only when real use shows the need.
 
 | Level | What to add | When to add it |
 |-------|-------------|----------------|
-| Basic | 3-5 capabilities | Always start here |
-| Planning | Progress tracking | Multi-step tasks lose coherence |
-| Subagents | Isolated child agents | Exploration pollutes context |
-| Skills | On-demand knowledge | Domain expertise needed |
+| Basic | 3 to 5 tools | Always start here |
+| Planning | A to-do list | Long tasks lose their way |
+| Subagents | Child agents with their own chat | Side work fills the main chat |
+| Skills | Know-how loaded on demand | The job needs a field's know-how |
 
-**Most agents never need to go beyond Level 2.**
+Many agents never need more than a to-do list.
 
-## Domain Examples
+## The same loop in every field
 
-**Business**: CRM queries, email, calendar, approvals
-**Research**: Database search, document analysis, citations
-**Operations**: Monitoring, tickets, notifications, escalation
-**Creative**: Asset generation, editing, collaboration, review
+| Field | Tools |
+|-------|-------|
+| Business | CRM lookup, email, calendar, sign-off |
+| Research | Database search, reading papers, citations |
+| Ops | Alerts, tickets, messages, hand-off to a person |
+| Creative | Make, edit, share and review drafts |
 
-The pattern is universal. Only the capabilities change.
+Only the tools change. The loop stays the same.
 
-## Key Principles
+## Mistakes to avoid
 
-1. **The model IS the agent** - Code just runs the loop
-2. **Capabilities enable** - What it CAN do
-3. **Knowledge informs** - What it KNOWS how to do
-4. **Constraints focus** - Limits create clarity
-5. **Trust liberates** - Let the model reason
-6. **Iteration reveals** - Start minimal, evolve from usage
+| Mistake | What goes wrong | Do this instead |
+|---------|-----------------|-----------------|
+| Building too much too soon | Hard to change | Start small |
+| Too many tools | The model picks the wrong one | Start with 3 to 5 |
+| Fixed steps | The agent cannot adapt | Let the model choose |
+| All the know-how in the prompt | The chat fills up | Load it on demand |
+| Checking every move | You fight the model | Trust it, then test |
 
-## Anti-Patterns
+## Files in this skill
 
-| Pattern | Problem | Solution |
-|---------|---------|----------|
-| Over-engineering | Complexity before need | Start simple |
-| Too many capabilities | Model confusion | 3-5 to start |
-| Rigid workflows | Can't adapt | Let model decide |
-| Front-loaded knowledge | Context bloat | Load on-demand |
-| Micromanagement | Undercuts intelligence | Trust the model |
+Read these for more:
 
-## Resources
+- `references/agent-philosophy.md` explains why the loop works.
+- `references/minimal-agent.py` is a full agent with three tools.
+- `references/tool-templates.py` has tool definitions you can copy.
+- `references/subagent-pattern.py` shows a child agent with a fresh chat.
+- `scripts/init_agent.py` makes a new agent project. Run `python scripts/init_agent.py my-agent`.
 
-**Philosophy & Theory**:
-- `references/agent-philosophy.md` - Deep dive into why agents work
+All of them call the model through `llm.chat` from this repo's `llm.py`.
 
-**Implementation**:
-- `references/minimal-agent.py` - Complete working agent (~80 lines)
-- `references/tool-templates.py` - Capability definitions
-- `references/subagent-pattern.py` - Context isolation
+## The right question
 
-**Scaffolding**:
-- `scripts/init_agent.py` - Generate new agent projects
+Do not ask how to make the system do a task. Ask what the model needs to do it.
 
-## The Agent Mindset
-
-**From**: "How do I make the system do X?"
-**To**: "How do I enable the model to do X?"
-
-**From**: "What's the workflow for this task?"
-**To**: "What capabilities would help accomplish this?"
-
-The best agent code is almost boring. Simple loops. Clear capabilities. Clean context. The magic isn't in the code.
-
-**Give the model capabilities and knowledge. Trust it to figure out the rest.**
+Good agent code looks dull. It is a short loop, clear tools and a clean chat.

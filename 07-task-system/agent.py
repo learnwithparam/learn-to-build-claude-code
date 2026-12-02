@@ -1,47 +1,33 @@
-#!/usr/bin/env python3
-"""
-07: Task System — File-Based DAG Task Graph
+"""07: The task system. Tasks live as JSON files in .tasks/, so they outlast any compaction.
 
-Tasks persist as JSON files in .tasks/ so they survive context compression.
-Each task has a dependency graph (blockedBy/blocks).
+Each task can wait on other tasks. Finishing a task frees the tasks that waited on it.
 
-Builds on 06 by externalizing planning state to disk. When context
-gets compressed, tasks remain intact because they live outside the conversation.
-
-Usage:
+Run it:
     uv run python 07-task-system/agent.py
+    uv run python 07-task-system/agent.py "plan three tasks for a small web page"
 """
 
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
 
-from dotenv import load_dotenv
-from litellm import completion
-
-load_dotenv(override=True)
-
-os.environ.setdefault("LITELLM_LOG", "ERROR")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import llm  # noqa: E402
 
 WORKDIR = Path.cwd()
-MODEL = os.getenv("MODEL_ID", "anthropic/claude-sonnet-4-20250514")
 TASKS_DIR = WORKDIR / ".tasks"
+SYSTEM = f"You are a coding agent in {WORKDIR}. Use the task tools to plan and track work."
+STATUSES = ("pending", "in_progress", "completed")
 
-SYSTEM_PROMPT = f"You are a coding agent at {WORKDIR}. Use task tools to plan and track work."
 
-
-# -- TaskManager: CRUD with dependency graph, persisted as JSON files --
 class TaskManager:
+    """Tasks as JSON files. blockedBy and blocks link them into a graph."""
+
     def __init__(self, tasks_dir: Path):
         self.dir = tasks_dir
-        self.dir.mkdir(exist_ok=True)
-        self._next_id = self._max_id() + 1
-
-    def _max_id(self) -> int:
-        ids = [int(f.stem.split("_")[1]) for f in self.dir.glob("task_*.json")]
-        return max(ids) if ids else 0
+        ids = [int(path.stem.split("_")[1]) for path in self.dir.glob("task_*.json")]
+        self._next_id = max(ids, default=0) + 1
 
     def _load(self, task_id: int) -> dict:
         path = self.dir / f"task_{task_id}.json"
@@ -49,14 +35,23 @@ class TaskManager:
             raise ValueError(f"Task {task_id} not found")
         return json.loads(path.read_text())
 
-    def _save(self, task: dict):
-        path = self.dir / f"task_{task['id']}.json"
-        path.write_text(json.dumps(task, indent=2))
+    def _save(self, task: dict) -> None:
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / f"task_{task['id']}.json").write_text(json.dumps(task, indent=2))
+
+    def _all(self) -> list[dict]:
+        tasks = [json.loads(path.read_text()) for path in self.dir.glob("task_*.json")]
+        return sorted(tasks, key=lambda task: task["id"])
 
     def create(self, subject: str, description: str = "") -> str:
         task = {
-            "id": self._next_id, "subject": subject, "description": description,
-            "status": "pending", "blockedBy": [], "blocks": [], "owner": "",
+            "id": self._next_id,
+            "subject": subject,
+            "description": description,
+            "status": "pending",
+            "blockedBy": [],
+            "blocks": [],
+            "owner": "",
         }
         self._save(task)
         self._next_id += 1
@@ -65,196 +60,207 @@ class TaskManager:
     def get(self, task_id: int) -> str:
         return json.dumps(self._load(task_id), indent=2)
 
-    def update(self, task_id: int, status: str = None,
-               add_blocked_by: list = None, add_blocks: list = None) -> str:
-        task = self._load(task_id)
+    def update(
+        self,
+        task_id: int,
+        status: str | None = None,
+        add_blocked_by: list[int] | None = None,
+        add_blocks: list[int] | None = None,
+    ) -> str:
+        self._load(task_id)
+        for blocker in add_blocked_by or []:
+            self._link(blocker, task_id)
+        for blocked in add_blocks or []:
+            self._link(task_id, blocked)
         if status:
-            if status not in ("pending", "in_progress", "completed"):
-                raise ValueError(f"Invalid status: {status}")
+            if status not in STATUSES:
+                raise ValueError(f"Status must be one of {', '.join(STATUSES)}")
+            task = self._load(task_id)
             task["status"] = status
-            # When a task is completed, remove it from all other tasks' blockedBy
+            self._save(task)
             if status == "completed":
                 self._clear_dependency(task_id)
-        if add_blocked_by:
-            task["blockedBy"] = list(set(task["blockedBy"] + add_blocked_by))
-        if add_blocks:
-            task["blocks"] = list(set(task["blocks"] + add_blocks))
-            # Bidirectional: also update the blocked tasks' blockedBy lists
-            for blocked_id in add_blocks:
-                try:
-                    blocked = self._load(blocked_id)
-                    if task_id not in blocked["blockedBy"]:
-                        blocked["blockedBy"].append(task_id)
-                        self._save(blocked)
-                except ValueError:
-                    pass
-        self._save(task)
-        return json.dumps(task, indent=2)
+        return self.get(task_id)
 
-    def _clear_dependency(self, completed_id: int):
-        """Remove completed_id from all other tasks' blockedBy lists."""
-        for f in self.dir.glob("task_*.json"):
-            task = json.loads(f.read_text())
-            if completed_id in task.get("blockedBy", []):
+    def _link(self, blocker_id: int, blocked_id: int) -> None:
+        """Both ends of the edge are written, so the graph reads the same from either side."""
+        if blocker_id == blocked_id:
+            raise ValueError("A task cannot block itself")
+        blocker, blocked = self._load(blocker_id), self._load(blocked_id)
+        if blocked_id not in blocker["blocks"]:
+            blocker["blocks"].append(blocked_id)
+        if blocker["status"] != "completed" and blocker_id not in blocked["blockedBy"]:
+            blocked["blockedBy"].append(blocker_id)
+        self._save(blocker)
+        self._save(blocked)
+
+    def _clear_dependency(self, completed_id: int) -> None:
+        """A finished task no longer blocks anyone."""
+        for task in self._all():
+            if completed_id in task["blockedBy"]:
                 task["blockedBy"].remove(completed_id)
                 self._save(task)
 
     def list_all(self) -> str:
-        tasks = []
-        for f in sorted(self.dir.glob("task_*.json")):
-            tasks.append(json.loads(f.read_text()))
+        tasks = self._all()
         if not tasks:
             return "No tasks."
+        marks = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}
         lines = []
-        for t in tasks:
-            marker = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}.get(t["status"], "[?]")
-            blocked = f" (blocked by: {t['blockedBy']})" if t.get("blockedBy") else ""
-            lines.append(f"{marker} #{t['id']}: {t['subject']}{blocked}")
+        for task in tasks:
+            waits = f" (blocked by: {task['blockedBy']})" if task["blockedBy"] else ""
+            lines.append(f"{marks[task['status']]} #{task['id']}: {task['subject']}{waits}")
         return "\n".join(lines)
 
 
 TASKS = TaskManager(TASKS_DIR)
 
 
-# -- Base tool implementations --
-def safe_path(p: str) -> Path:
-    path = (WORKDIR / p).resolve()
-    if not path.is_relative_to(WORKDIR):
-        raise ValueError(f"Path escapes workspace: {p}")
-    return path
+def safe_path(path: str) -> Path:
+    full = (WORKDIR / path).resolve()
+    if not full.is_relative_to(WORKDIR):
+        raise ValueError(f"Path escapes the work folder: {path}")
+    return full
+
 
 def run_bash(command: str) -> str:
-    dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
-    if any(d in command for d in dangerous):
-        return "Error: Dangerous command blocked"
+    if any(bad in command for bad in ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/sd"]):
+        return "Error: dangerous command blocked."
     try:
-        r = subprocess.run(command, shell=True, cwd=WORKDIR,
-                           capture_output=True, text=True, timeout=120)
-        out = (r.stdout + r.stderr).strip()
-        return out[:50000] if out else "(no output)"
+        done = subprocess.run(
+            command, shell=True, cwd=WORKDIR, capture_output=True, text=True, timeout=120
+        )
     except subprocess.TimeoutExpired:
-        return "Error: Timeout (120s)"
+        return "Error: the command ran for more than 120 seconds."
+    return (done.stdout + done.stderr).strip()[:50_000] or "(no output)"
 
-def run_read(path: str, limit: int = None) -> str:
-    try:
-        lines = safe_path(path).read_text().splitlines()
-        if limit and limit < len(lines):
-            lines = lines[:limit] + [f"... ({len(lines) - limit} more)"]
-        return "\n".join(lines)[:50000]
-    except Exception as e:
-        return f"Error: {e}"
+
+def run_read(path: str, limit: int | None = None) -> str:
+    lines = safe_path(path).read_text().splitlines()
+    if limit and limit < len(lines):
+        lines = lines[:limit] + [f"... ({len(lines) - limit} more lines)"]
+    return "\n".join(lines)[:50_000]
+
 
 def run_write(path: str, content: str) -> str:
-    try:
-        fp = safe_path(path)
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_text(content)
-        return f"Wrote {len(content)} bytes"
-    except Exception as e:
-        return f"Error: {e}"
+    file = safe_path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(content)
+    return f"Wrote {len(content)} characters to {path}"
+
 
 def run_edit(path: str, old_text: str, new_text: str) -> str:
-    try:
-        fp = safe_path(path)
-        c = fp.read_text()
-        if old_text not in c:
-            return f"Error: Text not found in {path}"
-        fp.write_text(c.replace(old_text, new_text, 1))
-        return f"Edited {path}"
-    except Exception as e:
-        return f"Error: {e}"
+    file = safe_path(path)
+    text = file.read_text()
+    if old_text not in text:
+        return f"Error: text not found in {path}"
+    file.write_text(text.replace(old_text, new_text, 1))
+    return f"Edited {path}"
 
 
 TOOL_HANDLERS = {
-    "bash":        lambda **kw: run_bash(kw["command"]),
-    "read_file":   lambda **kw: run_read(kw["path"], kw.get("limit")),
-    "write_file":  lambda **kw: run_write(kw["path"], kw["content"]),
-    "edit_file":   lambda **kw: run_edit(kw["path"], kw["old_text"], kw["new_text"]),
-    "task_create": lambda **kw: TASKS.create(kw["subject"], kw.get("description", "")),
-    "task_update": lambda **kw: TASKS.update(kw["task_id"], kw.get("status"), kw.get("addBlockedBy"), kw.get("addBlocks")),
-    "task_list":   lambda **kw: TASKS.list_all(),
-    "task_get":    lambda **kw: TASKS.get(kw["task_id"]),
+    "bash": run_bash,
+    "read_file": run_read,
+    "write_file": run_write,
+    "edit_file": run_edit,
+    "task_create": TASKS.create,
+    "task_update": TASKS.update,
+    "task_list": TASKS.list_all,
+    "task_get": TASKS.get,
 }
 
+
+def function(name: str, description: str, properties: dict, required: list[str]) -> dict:
+    """A tool with some optional inputs. llm.tool makes every input required."""
+    parameters = {"type": "object", "properties": properties, "required": required}
+    spec = {"name": name, "description": description, "parameters": parameters}
+    return {"type": "function", "function": spec}
+
+
+ID_LIST = {"type": "array", "items": {"type": "integer"}}
+
 TOOLS = [
-    {"type": "function", "function": {
-        "name": "bash", "description": "Run a shell command.",
-        "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
-    }},
-    {"type": "function", "function": {
-        "name": "read_file", "description": "Read file contents.",
-        "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]},
-    }},
-    {"type": "function", "function": {
-        "name": "write_file", "description": "Write content to file.",
-        "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]},
-    }},
-    {"type": "function", "function": {
-        "name": "edit_file", "description": "Replace exact text in file.",
-        "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]},
-    }},
-    {"type": "function", "function": {
-        "name": "task_create", "description": "Create a new task.",
-        "parameters": {"type": "object", "properties": {"subject": {"type": "string"}, "description": {"type": "string"}}, "required": ["subject"]},
-    }},
-    {"type": "function", "function": {
-        "name": "task_update", "description": "Update a task's status or dependencies.",
-        "parameters": {"type": "object", "properties": {"task_id": {"type": "integer"}, "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}, "addBlockedBy": {"type": "array", "items": {"type": "integer"}}, "addBlocks": {"type": "array", "items": {"type": "integer"}}}, "required": ["task_id"]},
-    }},
-    {"type": "function", "function": {
-        "name": "task_list", "description": "List all tasks with status summary.",
-        "parameters": {"type": "object", "properties": {}},
-    }},
-    {"type": "function", "function": {
-        "name": "task_get", "description": "Get full details of a task by ID.",
-        "parameters": {"type": "object", "properties": {"task_id": {"type": "integer"}}, "required": ["task_id"]},
-    }},
+    llm.tool("bash", "Run a shell command.", command={"type": "string"}),
+    function(
+        "read_file",
+        "Read a file. Give limit to read only the first lines.",
+        {"path": {"type": "string"}, "limit": {"type": "integer"}},
+        ["path"],
+    ),
+    llm.tool(
+        "write_file", "Write text to a file.", path={"type": "string"}, content={"type": "string"}
+    ),
+    llm.tool(
+        "edit_file",
+        "Replace exact text in a file.",
+        path={"type": "string"},
+        old_text={"type": "string"},
+        new_text={"type": "string"},
+    ),
+    function(
+        "task_create",
+        "Create a new task.",
+        {"subject": {"type": "string"}, "description": {"type": "string"}},
+        ["subject"],
+    ),
+    function(
+        "task_update",
+        "Change a task's status, or say which tasks it waits on or holds up.",
+        {
+            "task_id": {"type": "integer"},
+            "status": {"type": "string", "enum": list(STATUSES)},
+            "add_blocked_by": ID_LIST | {"description": "Tasks that must finish first"},
+            "add_blocks": ID_LIST | {"description": "Tasks that wait on this one"},
+        },
+        ["task_id"],
+    ),
+    llm.tool("task_list", "List every task with its status."),
+    llm.tool("task_get", "Show one task in full.", task_id={"type": "integer"}),
 ]
 
 
-def agent_loop(messages: list):
+def run_tool(name: str, args: dict) -> str:
+    if name not in TOOL_HANDLERS:
+        return f"Unknown tool: {name}"
+    try:
+        return TOOL_HANDLERS[name](**args)
+    except Exception as error:
+        return f"Error: {error}"
+
+
+def agent_loop(messages: list) -> str:
     while True:
-        response = completion(model=MODEL, messages=messages, tools=TOOLS)
-        message = response.choices[0].message
-        messages.append(message.model_dump(exclude_unset=True))
-        if not message.tool_calls:
-            return
-        for tc in message.tool_calls:
-            name = tc.function.name
-            args = json.loads(tc.function.arguments)
-            handler = TOOL_HANDLERS.get(name)
-            try:
-                output = handler(**args) if handler else f"Unknown tool: {name}"
-            except Exception as e:
-                output = f"Error: {e}"
-            print(f"> {name}: {str(output)[:200]}")
-            messages.append({"role": "tool", "tool_call_id": tc.id, "name": name, "content": str(output)})
+        reply = llm.chat(messages=messages, tools=TOOLS)
+        messages.append(reply.message)
+        if not reply.tool_calls:
+            return reply.text
+        for call in reply.tool_calls:
+            output = run_tool(call.name, call.args)
+            print(f"\033[33m> {call.name}:\033[0m {output[:200]}")
+            messages.append(llm.tool_result(call, output))
+
+
+def main() -> None:
+    history = [{"role": "system", "content": SYSTEM}]
+    if len(sys.argv) > 1:
+        history.append({"role": "user", "content": " ".join(sys.argv[1:])})
+        print(agent_loop(history))
+        return
+    print(f"07 task system in {WORKDIR}. Type q to quit.")
+    while True:
+        try:
+            task = input("\033[36m07 >> \033[0m").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if task.lower() in ("q", "quit", "exit"):
+            break
+        if task:
+            history.append({"role": "user", "content": task})
+            print(agent_loop(history))
 
 
 if __name__ == "__main__":
-    history = [{"role": "system", "content": SYSTEM_PROMPT}]
-
-    # One-shot mode: pass query as CLI argument
-    if len(sys.argv) > 1:
-        query = " ".join(sys.argv[1:])
-        history.append({"role": "user", "content": query})
-        agent_loop(history)
-        msg = history[-1]
-        content = msg.get("content", "") if isinstance(msg, dict) else ""
-        if content:
-            print(content)
-    else:
-        while True:
-            try:
-                query = input("\033[36m07 >> \033[0m")
-            except (EOFError, KeyboardInterrupt):
-                break
-            if query.strip().lower() in ("q", "exit", ""):
-                break
-            history.append({"role": "user", "content": query})
-            agent_loop(history)
-            msg = history[-1]
-            content = msg.get("content", "") if isinstance(msg, dict) else ""
-            if content:
-                print(content)
-            print()
+    try:
+        main()
+    except llm.SetupError as error:
+        sys.exit(str(error))

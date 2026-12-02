@@ -1,185 +1,125 @@
-# 05 Guide: Subagents & Skills
+# 05 guide: subagents and skills
 
-This level combines two powerful concepts that take the agent from capable to production-grade.
+This module adds two ideas. Part 1 is in `subagent.py`. Part 2 is in `agent.py`, which holds all of part 1 too.
 
----
+## Part 1: subagents
 
-## Part 1: Subagent Mechanism
+### The problem: a noisy chat
+Say you ask the agent to find the login code and then change it. First it reads many files. Each file goes into the chat as a tool result.
 
-### The Problem: Context Pollution
-
-A single agent exploring a codebase fills its context with file contents:
-
-```
-Main Agent History:
-  [exploring...] cat file1.py → 500 lines
-  [exploring...] cat file2.py → 300 lines
+```text
+main chat:
+  read src/app.py      -> 500 lines
+  read src/db.py       -> 300 lines
   ... 15 more files ...
-  [now refactoring...] "wait, what did file1 contain?"
+  now change the login code: "Where was it again?"
 ```
 
-### The Solution: Isolated Context
+By the time it starts the real work, the chat is full of text it no longer needs.
 
-```
-Main Agent History:
-  [Task: explore codebase]
-    → Subagent explores 20 files (in its own context)
-    → Returns ONLY: "Auth in src/auth/, DB in src/models/"
-  [now refactoring with clean context]
+### The fix: a helper with its own chat
+A subagent is a second agent loop with a fresh chat. The main agent starts one with the `Task` tool. The subagent does the reading in its own chat. Only its last answer, a short summary, comes back.
+
+```text
+main chat:
+  Task(explore, "find the login code")  -> "It is in src/auth.py, in login()."
+  now change the login code, with a clean chat
 ```
 
-### Agent Type Registry
+### Agent types
+`AGENT_TYPES` lists the kinds of subagent. Each kind has its own short prompt and its own tools.
+
+| Type | Tools | Job |
+| --- | --- | --- |
+| `explore` | `bash`, `read_file` | Read and search. Never change files. |
+| `code` | `bash`, `read_file`, `write_file`, `edit_file` | Make a change. |
+| `plan` | `bash`, `read_file` | Write a numbered plan. Never change files. |
+
+No subagent gets `Task`, so a subagent cannot start another one. No subagent gets `TodoWrite` either. The to-do list belongs to the main agent.
+
+### How run_task works
+`run_task` is the same loop as before, with three changes.
 
 ```python
-AGENT_TYPES = {
-    "explore": {
-        "tools": ["bash", "read_file"],  # No write access
-        "prompt": "Search and analyze. Never modify. Return summary."
-    },
-    "code": {
-        "tools": "*",  # All tools
-        "prompt": "Implement changes efficiently."
-    },
-    "plan": {
-        "tools": ["bash", "read_file"],  # Read-only
-        "prompt": "Analyze and output numbered plan. Don't change files."
-    }
-}
+messages = [
+    {"role": "system", "content": f"You are a {agent_type} subagent ..."},
+    {"role": "user", "content": prompt},
+]
+for _ in range(MAX_SUBAGENT_TURNS):
+    reply = llm.chat(messages=messages, tools=tools)
+    messages.append(reply.message)
+    if not reply.tool_calls:
+        return reply.text
+    for call in reply.tool_calls:
+        messages.append(llm.tool_result(call, run_tool(call, kind["tools"])))
 ```
 
-### How Subagents Work
+1. The message list is new. It holds a system prompt and the job, and nothing from the main chat.
+2. The model sees only the tools for its type. `run_tool` also checks the name, so a call to a tool outside the list gets an error.
+3. The loop stops after `MAX_SUBAGENT_TURNS` rounds, so a stuck subagent cannot run forever.
+
+The return value of `run_task` is the tool result the main agent sees. Everything else in the subagent chat is thrown away.
+
+Since the subagent sees none of the main chat, the main agent must put all it needs in `prompt`. That is why the `Task` tool text says so.
+
+## Part 2: skills
+
+### The problem: know-how
+Tools let the model act. But some jobs need know-how too. A good code review follows a checklist. A PDF job needs to know which program to run.
+
+You could put all of this in the system prompt. Then every request would carry every skill, even when the task needs none of them.
+
+### The fix: a skill file
+A skill is a folder with a `SKILL.md` file. The file starts with a short header between two `---` lines. Then comes the body.
+
+```markdown
+---
+name: code-review
+description: Review code for bugs and risks. Use when asked to review code.
+---
+
+# Code review
+1. Read the change.
+2. ...
+```
+
+To teach the agent a new kind of job, you write a file. There is no training.
+
+### Three layers
+The agent loads a skill a bit at a time.
+
+| Layer | What | When the model sees it |
+| --- | --- | --- |
+| 1 | `name` and `description` | Always. They sit in the system prompt and in the `Skill` tool text. |
+| 2 | The body of `SKILL.md` | Only after the model calls `Skill` |
+| 3 | Files in `scripts/`, `references/` or `assets/` | Only if the model reads or runs them |
+
+So ten skills cost ten short lines up front. The long text comes in only for the one skill in use.
+
+### The SkillLoader
+`SkillLoader` reads each `skills/<name>/SKILL.md` once, at start. It finds the `skills` folder from the place `agent.py` lives, not from the folder you run it in. `parse_skill_md` reads `name` and `description` from the header and keeps the rest as the body. A description may run over more than one line.
+
+### Why the skill goes in a tool result
+`run_skill` sends the skill text back as a tool result. It does not change the system prompt.
 
 ```python
-def run_task(description, prompt, agent_type):
-    # 1. Agent-specific system prompt
-    # 2. Filtered tools (explore can't write)
-    # 3. Isolated history (KEY: no parent context!)
-    sub_messages = [
-        {"role": "system", "content": sub_system},
-        {"role": "user", "content": prompt}
-    ]
-
-    # 4. Same agent loop
-    while True:
-        response = completion(model=MODEL, messages=sub_messages, tools=sub_tools)
-        message = response.choices[0].message
-        if not message.tool_calls:
-            break
-        # Execute tools, append tool results...
-
-    # 5. Return ONLY final text
-    return message.content or ""
+def run_skill(skill: str) -> str:
+    content = SKILLS.get_skill_content(skill)
+    ...
+    return f'<skill-loaded name="{skill}">\n{content}\n</skill-loaded>...'
 ```
 
-### Typical Flow
+The model provider can keep the start of a chat in a cache. A cache is a saved copy it can reuse, which costs less and runs faster. That only works while the start of the chat stays the same. If you put the skill in the system prompt, the start would change and the cache would miss. A tool result goes at the end, so the start stays the same.
 
-```
-User: "Refactor auth to use JWT"
+The rule to take away: treat the chat as a log you add to, not a page you edit.
 
-Main Agent:
-  1. Task(explore): "Find all auth-related files"
-     → Returns: "Auth in src/auth/login.py..."
+## Where this leaves the agent
+| Module | What it added |
+| --- | --- |
+| 01 | The loop |
+| 02 | Bash and some structure |
+| 03 | Four tools that cover most jobs |
+| 04 | A visible plan |
+| 05 | Helpers with a clean chat, and know-how on demand |
 
-  2. Task(plan): "Design JWT migration"
-     → Returns: "1. Add jwt lib 2. Create utils..."
-
-  3. Task(code): "Implement JWT tokens"
-     → Returns: "Created jwt_utils.py, updated login.py"
-
-  4. Summarize changes
-```
-
----
-
-## Part 2: Skills Mechanism
-
-### The Paradigm Shift: Knowledge Externalization
-
-**Traditional AI**: Knowledge locked in model parameters
-- To teach new skills: collect data → train → deploy
-- Cost: $10K-$1M+, Timeline: Weeks
-
-**Skills**: Knowledge stored in editable files
-- To teach new skills: write a SKILL.md file
-- Cost: Free, Timeline: Minutes
-
-### Tools vs Skills
-
-| Concept | What it is | Example |
-|---------|------------|---------|
-| **Tool** | What model CAN do | bash, read_file, write |
-| **Skill** | How model KNOWS to do | PDF processing, MCP dev |
-
-Tools are capabilities. Skills are knowledge.
-
-### Progressive Disclosure
-
-```
-Layer 1: Metadata (always loaded)     ~100 tokens/skill
-         └─ name + description
-
-Layer 2: SKILL.md body (on trigger)   ~2000 tokens
-         └─ Detailed instructions
-
-Layer 3: Resources (as needed)        Unlimited
-         └─ scripts/, references/, assets/
-```
-
-### Cache-Preserving Injection
-
-**Critical insight**: Skill content goes into `tool_result` (user message), NOT system prompt.
-
-```python
-# Wrong: edit system prompt each time → cache invalidated (20-50x cost)
-system = f"Skills: {loaded_skill_content}"
-
-# Right: append skill as tool result → prefix unchanged, cache hit
-def run_skill(skill_name):
-    content = SKILLS.get_skill_content(skill_name)
-    return f'<skill-loaded name="{skill_name}">{content}</skill-loaded>'
-```
-
-This preserves prompt cache because the system prompt never changes.
-
-### The SKILL.md Standard
-
-```
-skills/
-├── pdf/
-│   └── SKILL.md          # Required: YAML frontmatter + Markdown body
-├── mcp-builder/
-│   ├── SKILL.md
-│   └── references/       # Optional: docs, specs
-└── code-review/
-    ├── SKILL.md
-    └── scripts/          # Optional: helper scripts
-```
-
-### Caching Economics
-
-| Anti-Pattern | Cost Multiplier |
-|-------------|----------------|
-| Dynamic system prompt | **20-50x** |
-| Message compression | **5-15x** |
-| Sliding window | **30-50x** |
-| Message editing | **10-30x** |
-
-> **Treat context as append-only log, not editable document.**
-
----
-
-## Series Summary
-
-| Level | Theme | Key Insight |
-|-------|-------|-------------|
-| 🟢 Noob | Hello World | The loop is everything |
-| 🔵 Beginner | Bash Agent | One tool + structure = real agent |
-| 🟡 Intermediate | Model as Agent | 4 tools cover 90% of use cases |
-| 🟠 Advanced | Structured Planning | Constraints enable, not limit |
-| 🔴 Expert | Subagents + Skills | Divide, conquer, and know |
-
----
-
-**Tools let models act. Skills let models know how.**
-
-[← Structured Planning Guide](../04-structured-planning/GUIDE.md) | [Back to README](./README.md)
+[Back to README](./README.md) | [Previous guide: structured planning](../04-structured-planning/GUIDE.md)

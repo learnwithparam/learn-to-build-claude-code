@@ -1,237 +1,217 @@
-#!/usr/bin/env python3
-"""
-08: Background Tasks — Daemon Threads + Notification Queue
+"""08: Background tasks. Slow commands run in threads, and the agent keeps working.
 
-Run commands in background threads. A notification queue is drained
-before each LLM call to deliver results non-blockingly.
+When a command finishes, its thread puts a note in a queue. Before each model call,
+the loop drains the queue and hands the notes to the model.
 
-Builds on 07 by adding asynchronous execution. Long-running commands
-no longer block the agent loop.
-
-Usage:
+Run it:
     uv run python 08-background-tasks/agent.py
+    uv run python 08-background-tasks/agent.py "run 'sleep 2 && echo hi' in the background"
 """
 
-import json
-import os
 import subprocess
 import sys
 import threading
 import uuid
 from pathlib import Path
 
-from dotenv import load_dotenv
-from litellm import completion
-
-load_dotenv(override=True)
-
-os.environ.setdefault("LITELLM_LOG", "ERROR")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import llm  # noqa: E402
 
 WORKDIR = Path.cwd()
-MODEL = os.getenv("MODEL_ID", "anthropic/claude-sonnet-4-20250514")
-
-SYSTEM_PROMPT = f"You are a coding agent at {WORKDIR}. Use background_run for long-running commands."
+SYSTEM = f"You are a coding agent in {WORKDIR}. Use background_run for slow commands. Be brief."
 
 
-# -- BackgroundManager: threaded execution + notification queue --
 class BackgroundManager:
+    """Runs commands in threads. Finished ones wait in a queue until the loop drains it."""
+
     def __init__(self):
-        self.tasks = {}  # task_id -> {status, result, command}
-        self._notification_queue = []  # completed task results
+        self.tasks = {}
+        self._notification_queue = []
         self._lock = threading.Lock()
 
     def run(self, command: str) -> str:
-        """Start a background thread, return task_id immediately."""
-        task_id = str(uuid.uuid4())[:8]
+        task_id = uuid.uuid4().hex[:8]
         self.tasks[task_id] = {"status": "running", "result": None, "command": command}
-        thread = threading.Thread(
-            target=self._execute, args=(task_id, command), daemon=True
-        )
-        thread.start()
+        threading.Thread(target=self._execute, args=(task_id, command), daemon=True).start()
         return f"Background task {task_id} started: {command[:80]}"
 
-    def _execute(self, task_id: str, command: str):
-        """Thread target: run subprocess, capture output, push to queue."""
+    def _execute(self, task_id: str, command: str) -> None:
         try:
-            r = subprocess.run(
-                command, shell=True, cwd=WORKDIR,
-                capture_output=True, text=True, timeout=300
+            done = subprocess.run(
+                command, shell=True, cwd=WORKDIR, capture_output=True, text=True, timeout=300
             )
-            output = (r.stdout + r.stderr).strip()[:50000]
-            status = "completed"
+            output, status = (done.stdout + done.stderr).strip()[:50_000], "completed"
         except subprocess.TimeoutExpired:
-            output = "Error: Timeout (300s)"
-            status = "timeout"
-        except Exception as e:
-            output = f"Error: {e}"
-            status = "error"
-        self.tasks[task_id]["status"] = status
-        self.tasks[task_id]["result"] = output or "(no output)"
+            output, status = "Error: the command ran for more than 300 seconds.", "timeout"
+        except Exception as error:
+            output, status = f"Error: {error}", "error"
+        output = output or "(no output)"
         with self._lock:
-            self._notification_queue.append({
-                "task_id": task_id,
-                "status": status,
-                "command": command[:80],
-                "result": (output or "(no output)")[:500],
-            })
+            self.tasks[task_id] |= {"status": status, "result": output}
+            self._notification_queue.append(
+                {"task_id": task_id, "status": status, "result": output[:500]}
+            )
 
-    def check(self, task_id: str = None) -> str:
-        """Check status of one task or list all."""
+    def check(self, task_id: str | None = None) -> str:
+        """One task in full, or a line for each task."""
         if task_id:
-            t = self.tasks.get(task_id)
-            if not t:
-                return f"Error: Unknown task {task_id}"
-            return f"[{t['status']}] {t['command'][:60]}\n{t.get('result') or '(running)'}"
-        lines = []
-        for tid, t in self.tasks.items():
-            lines.append(f"{tid}: [{t['status']}] {t['command'][:60]}")
-        return "\n".join(lines) if lines else "No background tasks."
+            task = self.tasks.get(task_id)
+            if not task:
+                return f"Error: unknown task {task_id}"
+            return f"[{task['status']}] {task['command'][:60]}\n{task['result'] or '(running)'}"
+        lines = [f"{tid}: [{t['status']}] {t['command'][:60]}" for tid, t in self.tasks.items()]
+        return "\n".join(lines) or "No background tasks."
 
     def drain_notifications(self) -> list:
-        """Return and clear all pending completion notifications."""
+        """Take every note out of the queue and give them back."""
         with self._lock:
-            notifs = list(self._notification_queue)
+            notes = list(self._notification_queue)
             self._notification_queue.clear()
-        return notifs
+        return notes
 
 
 BG = BackgroundManager()
 
 
-# -- Tool implementations --
-def safe_path(p: str) -> Path:
-    path = (WORKDIR / p).resolve()
-    if not path.is_relative_to(WORKDIR):
-        raise ValueError(f"Path escapes workspace: {p}")
-    return path
+def safe_path(path: str) -> Path:
+    full = (WORKDIR / path).resolve()
+    if not full.is_relative_to(WORKDIR):
+        raise ValueError(f"Path escapes the work folder: {path}")
+    return full
+
 
 def run_bash(command: str) -> str:
-    dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
-    if any(d in command for d in dangerous):
-        return "Error: Dangerous command blocked"
+    if any(bad in command for bad in ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/sd"]):
+        return "Error: dangerous command blocked."
     try:
-        r = subprocess.run(command, shell=True, cwd=WORKDIR,
-                           capture_output=True, text=True, timeout=120)
-        out = (r.stdout + r.stderr).strip()
-        return out[:50000] if out else "(no output)"
+        done = subprocess.run(
+            command, shell=True, cwd=WORKDIR, capture_output=True, text=True, timeout=120
+        )
     except subprocess.TimeoutExpired:
-        return "Error: Timeout (120s)"
+        return "Error: the command ran for more than 120 seconds."
+    return (done.stdout + done.stderr).strip()[:50_000] or "(no output)"
 
-def run_read(path: str, limit: int = None) -> str:
-    try:
-        lines = safe_path(path).read_text().splitlines()
-        if limit and limit < len(lines):
-            lines = lines[:limit] + [f"... ({len(lines) - limit} more)"]
-        return "\n".join(lines)[:50000]
-    except Exception as e:
-        return f"Error: {e}"
+
+def run_read(path: str, limit: int | None = None) -> str:
+    lines = safe_path(path).read_text().splitlines()
+    if limit and limit < len(lines):
+        lines = lines[:limit] + [f"... ({len(lines) - limit} more lines)"]
+    return "\n".join(lines)[:50_000]
+
 
 def run_write(path: str, content: str) -> str:
-    try:
-        fp = safe_path(path)
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_text(content)
-        return f"Wrote {len(content)} bytes"
-    except Exception as e:
-        return f"Error: {e}"
+    file = safe_path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(content)
+    return f"Wrote {len(content)} characters to {path}"
+
 
 def run_edit(path: str, old_text: str, new_text: str) -> str:
-    try:
-        fp = safe_path(path)
-        c = fp.read_text()
-        if old_text not in c:
-            return f"Error: Text not found in {path}"
-        fp.write_text(c.replace(old_text, new_text, 1))
-        return f"Edited {path}"
-    except Exception as e:
-        return f"Error: {e}"
+    file = safe_path(path)
+    text = file.read_text()
+    if old_text not in text:
+        return f"Error: text not found in {path}"
+    file.write_text(text.replace(old_text, new_text, 1))
+    return f"Edited {path}"
 
 
 TOOL_HANDLERS = {
-    "bash":             lambda **kw: run_bash(kw["command"]),
-    "read_file":        lambda **kw: run_read(kw["path"], kw.get("limit")),
-    "write_file":       lambda **kw: run_write(kw["path"], kw["content"]),
-    "edit_file":        lambda **kw: run_edit(kw["path"], kw["old_text"], kw["new_text"]),
-    "background_run":   lambda **kw: BG.run(kw["command"]),
-    "check_background": lambda **kw: BG.check(kw.get("task_id")),
+    "bash": run_bash,
+    "read_file": run_read,
+    "write_file": run_write,
+    "edit_file": run_edit,
+    "background_run": BG.run,
+    "check_background": BG.check,
 }
 
+
+def function(name: str, description: str, properties: dict, required: list[str]) -> dict:
+    """A tool with some optional inputs. llm.tool makes every input required."""
+    parameters = {"type": "object", "properties": properties, "required": required}
+    spec = {"name": name, "description": description, "parameters": parameters}
+    return {"type": "function", "function": spec}
+
+
 TOOLS = [
-    {"type": "function", "function": {
-        "name": "bash", "description": "Run a shell command (blocking).",
-        "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
-    }},
-    {"type": "function", "function": {
-        "name": "read_file", "description": "Read file contents.",
-        "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]},
-    }},
-    {"type": "function", "function": {
-        "name": "write_file", "description": "Write content to file.",
-        "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]},
-    }},
-    {"type": "function", "function": {
-        "name": "edit_file", "description": "Replace exact text in file.",
-        "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]},
-    }},
-    {"type": "function", "function": {
-        "name": "background_run", "description": "Run command in background thread. Returns task_id immediately.",
-        "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
-    }},
-    {"type": "function", "function": {
-        "name": "check_background", "description": "Check background task status. Omit task_id to list all.",
-        "parameters": {"type": "object", "properties": {"task_id": {"type": "string"}}},
-    }},
+    llm.tool("bash", "Run a shell command and wait for it.", command={"type": "string"}),
+    function(
+        "read_file",
+        "Read a file. Give limit to read only the first lines.",
+        {"path": {"type": "string"}, "limit": {"type": "integer"}},
+        ["path"],
+    ),
+    llm.tool(
+        "write_file", "Write text to a file.", path={"type": "string"}, content={"type": "string"}
+    ),
+    llm.tool(
+        "edit_file",
+        "Replace exact text in a file.",
+        path={"type": "string"},
+        old_text={"type": "string"},
+        new_text={"type": "string"},
+    ),
+    llm.tool(
+        "background_run",
+        "Start a shell command in the background. Returns a task id at once.",
+        command={"type": "string"},
+    ),
+    function(
+        "check_background",
+        "Check one background task. Leave out task_id to list them all.",
+        {"task_id": {"type": "string"}},
+        [],
+    ),
 ]
 
 
-def agent_loop(messages: list):
+def run_tool(name: str, args: dict) -> str:
+    if name not in TOOL_HANDLERS:
+        return f"Unknown tool: {name}"
+    try:
+        return TOOL_HANDLERS[name](**args)
+    except Exception as error:
+        return f"Error: {error}"
+
+
+def agent_loop(messages: list) -> str:
     while True:
-        # Drain background notifications and inject as system message before LLM call
-        notifs = BG.drain_notifications()
-        if notifs and len(messages) > 1:
-            notif_text = "\n".join(
-                f"[bg:{n['task_id']}] {n['status']}: {n['result']}" for n in notifs
+        notes = BG.drain_notifications()
+        if notes:
+            lines = "\n".join(f"[bg:{n['task_id']}] {n['status']}: {n['result']}" for n in notes)
+            messages.append(
+                {"role": "user", "content": f"<background-results>\n{lines}\n</background-results>"}
             )
-            messages.append({"role": "user", "content": f"<background-results>\n{notif_text}\n</background-results>"})
-            messages.append({"role": "assistant", "content": "Noted background results."})
-        response = completion(model=MODEL, messages=messages, tools=TOOLS)
-        message = response.choices[0].message
-        messages.append(message.model_dump(exclude_unset=True))
-        if not message.tool_calls:
-            return
-        for tc in message.tool_calls:
-            handler = TOOL_HANDLERS.get(tc.function.name)
-            try:
-                args = json.loads(tc.function.arguments)
-                output = handler(**args) if handler else f"Unknown tool: {tc.function.name}"
-            except Exception as e:
-                output = f"Error: {e}"
-            print(f"> {tc.function.name}: {str(output)[:200]}")
-            messages.append({"role": "tool", "tool_call_id": tc.id, "name": tc.function.name, "content": str(output)})
+        reply = llm.chat(messages=messages, tools=TOOLS)
+        messages.append(reply.message)
+        if not reply.tool_calls:
+            return reply.text
+        for call in reply.tool_calls:
+            output = run_tool(call.name, call.args)
+            print(f"\033[33m> {call.name}:\033[0m {output[:200]}")
+            messages.append(llm.tool_result(call, output))
+
+
+def main() -> None:
+    history = [{"role": "system", "content": SYSTEM}]
+    if len(sys.argv) > 1:
+        history.append({"role": "user", "content": " ".join(sys.argv[1:])})
+        print(agent_loop(history))
+        return
+    print(f"08 background tasks in {WORKDIR}. Type q to quit.")
+    while True:
+        try:
+            task = input("\033[36m08 >> \033[0m").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if task.lower() in ("q", "quit", "exit"):
+            break
+        if task:
+            history.append({"role": "user", "content": task})
+            print(agent_loop(history))
 
 
 if __name__ == "__main__":
-    history = [{"role": "system", "content": SYSTEM_PROMPT}]
-
-    # One-shot mode: pass query as CLI argument
-    if len(sys.argv) > 1:
-        query = " ".join(sys.argv[1:])
-        history.append({"role": "user", "content": query})
-        agent_loop(history)
-        message = history[-1]
-        if isinstance(message, dict) and message.get("content"):
-            print(message["content"])
-    else:
-        while True:
-            try:
-                query = input("\033[36m08 >> \033[0m")
-            except (EOFError, KeyboardInterrupt):
-                break
-            if query.strip().lower() in ("q", "exit", ""):
-                break
-            history.append({"role": "user", "content": query})
-            agent_loop(history)
-            message = history[-1]
-            if isinstance(message, dict) and message.get("content"):
-                print(message["content"])
-            print()
+    try:
+        main()
+    except llm.SetupError as error:
+        sys.exit(str(error))

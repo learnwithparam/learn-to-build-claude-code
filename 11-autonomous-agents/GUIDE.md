@@ -1,117 +1,91 @@
-# 11 Guide: Autonomous Agents
+# 11 guide: autonomous agents
 
-## The Problem: Passive Teammates
+## The problem
+In modules 09 and 10, a teammate only works when the lead gives it a job. When the job is done, it stops. Now say new tasks land on the board. Someone has to notice them and hand them out. That someone is the lead, and the lead is busy.
 
-In modules 09-10, teammates only work when the lead tells them to. They can't find work on their own. If new tasks appear on the board, someone has to manually assign them.
-
-## The Solution: WORK/IDLE Lifecycle
-
-Instead of stopping when a task is done, teammates enter an **idle phase** where they actively look for more work:
+## The fix: WORK, then IDLE
+A teammate now has two phases. In the WORK phase it runs the normal agent loop. In the IDLE phase it looks for more work. Here is the top of the cycle in `TeammateManager._loop`.
 
 ```python
 while True:
-    # -- WORK PHASE --
-    for _ in range(50):
-        response = completion(...)
-        if not message.tool_calls:
-            break  # No more work → go idle
-        # Execute tools...
-
-    # -- IDLE PHASE --
-    for _ in range(polls):
-        time.sleep(5)
-
-        # Check inbox for messages
-        inbox = BUS.read_inbox(name)
-        if inbox:
-            resume = True
-            break
-
-        # Scan task board for unclaimed work
-        unclaimed = scan_unclaimed_tasks()
-        if unclaimed:
-            claim_task(unclaimed[0]["id"], name)
-            resume = True
-            break
-
-    if not resume:
-        # Timed out → shutdown
-        return
+    if self._work(name, messages) == "shutdown":
+        break
+    self._set_status(name, "idle")
+    if self._idle(name, role, team_name, messages) == "shutdown":
+        break
+    self._set_status(name, "working")
+self._set_status(name, "shutdown")
 ```
 
-## Task Board Scanning
+The WORK phase ends when the model stops asking for tools. It also ends when the model calls the `idle` tool. It runs at most `MAX_WORK_ROUNDS` model calls, which is 50.
 
-The key function finds actionable tasks:
+## The IDLE phase
+`_idle` waits `POLL_INTERVAL` seconds, then looks around. It does this until `IDLE_TIMEOUT` seconds have passed.
 
 ```python
-def scan_unclaimed_tasks():
-    unclaimed = []
-    for f in TASKS_DIR.glob("task_*.json"):
-        task = json.loads(f.read_text())
-        if (task["status"] == "pending"      # Not started
-                and not task["owner"]         # Nobody claimed it
-                and not task["blockedBy"]):   # No dependencies
-            unclaimed.append(task)
-    return unclaimed
+for _ in range(max(1, int(IDLE_TIMEOUT / POLL_INTERVAL))):
+    time.sleep(POLL_INTERVAL)
+    news = self._take_inbox(name, messages)
+    if news:
+        return news
+    for task in scan_unclaimed_tasks():
+        if claim_task(task["id"], name).startswith("Claimed"):
+            ...
+            return "work"
+return "shutdown"
 ```
 
-Three conditions must all be true: pending status, no owner, and no blockers.
+1. New mail? Go back to work. A `shutdown_request` ends the teammate.
+2. An open task? Claim it, add it to the chat and go back to work.
+3. Nothing for the whole wait? Shut down.
 
-## Claiming with Thread Safety
+So every teammate stops on its own in the end. No thread waits forever.
 
-Multiple teammates might scan simultaneously:
+## Scanning the board
+A task is open when three things are true.
 
 ```python
-_claim_lock = threading.Lock()
-
-def claim_task(task_id, owner):
-    with _claim_lock:
-        task = load_task(task_id)
-        task["owner"] = owner
-        task["status"] = "in_progress"
-        save_task(task)
+if task.get("status") == "pending" and not task.get("owner") and not task.get("blockedBy"):
+    unclaimed.append(task)
 ```
 
-The lock prevents two teammates from claiming the same task.
+It is pending. Nobody owns it. It waits on no other task.
 
-## Identity Re-Injection
-
-After context compression, a teammate might lose its identity:
+## Claiming with a lock
+Two idle teammates can scan the board at the same time. Both can see the same open task. A lock alone is not enough. The second teammate would get the lock after the first and take the task again.
 
 ```python
-def make_identity_block(name, role, team_name):
-    return {
-        "role": "user",
-        "content": f"<identity>You are '{name}', role: {role}, team: {team_name}.</identity>",
-    }
+with _claim_lock:
+    task = json.loads(path.read_text())
+    if task.get("owner") and task["owner"] != owner:
+        return f"Error: task {task_id} is already owned by {task['owner']}"
+    task["owner"] = owner
+    task["status"] = "in_progress"
+```
 
-# Before resuming work after compression:
-if len(messages) <= 4:  # Short history = likely compressed
+The lock makes the check and the write happen as one step. The owner check turns the late teammate away. It then tries the next open task.
+
+## The identity block
+Module 06 showed how a long chat gets squeezed into a short summary. After that, a teammate can forget its own name. A short chat is a hint that this has happened. So before new work starts, the teammate gets a reminder.
+
+```python
+if len(messages) <= 4:
     messages.insert(1, make_identity_block(name, role, team_name))
     messages.insert(2, {"role": "assistant", "content": f"I am {name}. Continuing."})
 ```
 
-This ensures the teammate remembers who it is even after a summary replaces its history.
+The block is a user message in `<identity>` tags. It says the name, the role and the team.
 
-## Design Rationale
+## How the lead makes tasks
+The lead has no task tool. Its system prompt shows the shape of a task file. So the lead writes tasks with `write_file` into `.tasks/`, and teammates find them there.
 
+## The choices
 | Choice | Why |
-|--------|-----|
-| 5s poll interval | Responsive without being wasteful |
-| 60s idle timeout | Don't keep idle threads forever |
-| Claim lock | Prevent double-claiming |
-| Identity re-injection | Context compression erases identity |
+| --- | --- |
+| Poll every 5 seconds | Quick to react, but not busy all the time |
+| Stop after 60 idle seconds | An idle thread should not live forever |
+| 50 rounds per work phase | A confused model cannot loop forever |
+| A lock and an owner check | One task, one owner |
+| The identity block | A summary can wipe out who the teammate is |
 
-## The Bigger Picture
-
-Claude Code's agent model is similar:
-- Agents that pick up tasks from a queue
-- Idle polling between work phases
-- Identity preservation across context boundaries
-- Autonomous decision-making about what to work on next
-
----
-
-**The best agents don't wait to be told what to do.**
-
-[← Team Protocols Guide](../10-team-protocols/GUIDE.md) | [Back to README](./README.md) | [Next: Worktree Isolation →](../12-worktree-isolation/GUIDE.md)
+[Back to README](./README.md) | [Next guide: worktree isolation](../12-worktree-isolation/GUIDE.md)

@@ -1,92 +1,67 @@
-# 08 Guide: Background Tasks
+# 08 guide: work while you wait
 
-## The Problem: Blocking Execution
+## The problem
+In modules 01 to 07, every tool call blocks the loop. The model asks for a command. The loop waits for it to end. Only then does the model get to think again.
 
-Every tool call in modules 01-07 blocks the agent loop. The model waits for the command to finish before it can think about anything else.
+```text
+one after another:
+  [tests 30s] -> wait -> [lint 10s] -> wait -> [build 20s]     60s, the agent sits idle
 
-```
-Sequential:
-  [run tests (30s)] ──wait── [lint (10s)] ──wait── [build (20s)]
-  Total: 60s, agent idle for most of it
-
-Parallel:
-  [run tests (30s)]
-  [lint (10s)]       ← all start immediately
-  [build (20s)]
-  Total: 30s, agent keeps working
+all at once:
+  [tests 30s]
+  [lint 10s]      all three start at once
+  [build 20s]                                                   30s, the agent keeps going
 ```
 
-## The Solution: BackgroundManager
+## The fix: BackgroundManager
+`BackgroundManager` runs each command in its own thread. A thread is a second line of work inside the same program.
 
 ```python
-class BackgroundManager:
-    def __init__(self):
-        self.tasks = {}               # task_id -> {status, result, command}
-        self._notification_queue = []  # completed results, thread-safe
-        self._lock = threading.Lock()
-
-    def run(self, command):
-        """Start a daemon thread, return task_id immediately."""
-        task_id = str(uuid.uuid4())[:8]
-        thread = threading.Thread(target=self._execute, args=(task_id, command), daemon=True)
-        thread.start()
-        return f"Background task {task_id} started"
-
-    def drain_notifications(self):
-        """Return and clear all pending completions."""
-        with self._lock:
-            notifs = list(self._notification_queue)
-            self._notification_queue.clear()
-        return notifs
+def run(self, command: str) -> str:
+    task_id = uuid.uuid4().hex[:8]
+    self.tasks[task_id] = {"status": "running", "result": None, "command": command}
+    threading.Thread(target=self._execute, args=(task_id, command), daemon=True).start()
+    return f"Background task {task_id} started: {command[:80]}"
 ```
 
-## The Drain Pattern
+`run` returns at once with a short task id. The thread runs `_execute`, which runs the command. When it ends, `_execute` saves the result. It also puts a note in `_notification_queue`.
 
-Before each LLM call, drain the notification queue:
+## The drain step
+The notes wait in the queue. Before each model call, the loop drains it. That means it takes every note out and adds them to the chat as one user message.
 
 ```python
-def agent_loop(messages):
+def agent_loop(messages: list) -> str:
     while True:
-        # Drain background results and inject as context
-        notifs = BG.drain_notifications()
-        if notifs:
-            messages.append({"role": "user", "content": format_notifications(notifs)})
-            messages.append({"role": "assistant", "content": "Noted background results."})
-
-        # Normal LLM call
-        response = completion(model=MODEL, messages=messages, tools=TOOLS)
-        # ... handle response ...
+        notes = BG.drain_notifications()
+        if notes:
+            lines = "\n".join(f"[bg:{n['task_id']}] {n['status']}: {n['result']}" for n in notes)
+            messages.append({"role": "user", "content": f"<background-results>\n{lines}\n</background-results>"})
+        reply = llm.chat(messages=messages, tools=TOOLS)
+        ...
 ```
 
-This ensures the model sees background results at the right time — between turns, not mid-tool-call.
+So the model hears about a finished command on its next turn. It never gets cut off in the middle of one. The note holds the first 500 characters of the output. The model can call `check_background` with the task id to read all of it.
 
-## Thread Safety
+One catch: the drain only runs inside the loop. If the model ends its turn while a command still runs, the note waits for your next task.
 
-The `_lock` protects the notification queue:
-- Background threads write to it (append results)
-- Main thread reads from it (drain before LLM call)
-- Without the lock, concurrent access could corrupt the list
+## The lock
+Two threads touch the queue. A background thread adds notes. The main thread drains them. If both act at the same moment, a note could be lost. `_lock` makes them take turns.
 
-## Design Rationale
+```python
+def drain_notifications(self) -> list:
+    with self._lock:
+        notes = list(self._notification_queue)
+        self._notification_queue.clear()
+    return notes
+```
 
+## Choices in the code
 | Choice | Why |
-|--------|-----|
-| Daemon threads | Die when main process exits (no orphans) |
-| UUID task IDs | No global counter needed |
-| Notification queue | Decouples execution from delivery |
-| Drain before LLM | Model gets fresh context each turn |
+| --- | --- |
+| Daemon threads | They stop when the program stops, so they never keep it open |
+| Short random task ids | No shared counter to guard |
+| A queue of notes | The thread that runs a command does not need to know about the chat |
+| Drain before each model call | The model sees fresh results on every turn |
+| A 300 second limit | A stuck command ends as `timeout` and does not hang forever |
 
-## The Bigger Picture
-
-Claude Code runs background tasks for things like:
-- Test suites while the agent continues coding
-- Build processes that report back when done
-- Linting that doesn't block the main loop
-
-The pattern is always: spawn, continue, collect results later.
-
----
-
-**Non-blocking is the default for production agents.**
-
-[← Task System Guide](../07-task-system/GUIDE.md) | [Back to README](./README.md) | [Next: Agent Teams →](../09-agent-teams/GUIDE.md)
+[Back to README](./README.md) | [Next guide: agent teams](../09-agent-teams/GUIDE.md)

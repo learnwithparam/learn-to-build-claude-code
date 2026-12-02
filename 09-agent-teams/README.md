@@ -1,71 +1,78 @@
-# 09: Agent Teams — TeammateManager + MessageBus
+# 09: Agent teams
 
-> **Key Insight**: Teammates that can talk to each other.
+> Key idea: teammates are agents with names. Each one runs its own loop, and they talk through inboxes.
 
-## What You'll Learn
+## What you will learn
+- How a lead agent starts named teammates that keep their own chat.
+- How a file inbox works. Senders add a line. The owner reads it and clears it.
+- How `TeammateManager` keeps track of who is on the team.
+- How `MessageBus` carries messages between agents.
+- Why each teammate loop needs a step limit.
 
-- **Persistent teammates** — named agents that live beyond a single task
-- **JSONL inboxes** — file-based append/drain messaging
-- **TeammateManager** — spawning and tracking team members
-- **MessageBus** — structured communication between agents
+## Before you start
+- You did [08: Background tasks](../08-background-tasks/README.md). There, work ran in a thread and sent back a note.
+- You ran `make setup` and put your key in `.env`.
 
-## Prerequisites
-
-- Completed [08: Background Tasks](../08-background-tasks/README.md)
-- Understand threaded execution and notification patterns
-
-## How to Run
+## Run it
 
 ```bash
 make 09-agent-teams
-# or
-uv run python 09-agent-teams/agent.py
-
-# Check team status
-# Type /team in the REPL
-# Type /inbox to read lead's inbox
 ```
 
-## What's New vs Module 08
+Expect: `09 agent teams in <your folder>. Type /team, /inbox, or q to quit.` Then ask for a team, such as `spawn alice to write hello.py and tell me when she is done`.
 
-| Feature | 08 (Background Tasks) | 09 (Agent Teams) |
-|---------|----------------------|-----------------|
-| Agents | Single agent + bg threads | Lead + named teammates |
-| Communication | Notification queue | Bidirectional JSONL inboxes |
-| Lifecycle | Fire and forget | Persistent (spawn → work → idle) |
-| Identity | Anonymous threads | Named roles (alice, bob) |
+Type `/team` to see each teammate and what it is doing.
 
-## Key Concept: JSONL Inboxes
+Expect: `Team: default` and one line per teammate, such as `alice (coder): working`.
 
-```
-.team/inbox/
-  alice.jsonl    ← messages for alice (append-only)
-  bob.jsonl      ← messages for bob
-  lead.jsonl     ← messages for the lead
+Type `/inbox` to read the messages sent to the lead.
 
-send_message("alice", "fix the auth bug"):
-  → append to alice.jsonl
+Expect: a JSON list of messages, or `[]` when the inbox is empty.
 
-read_inbox("alice"):
-  → read all lines, clear file (drain)
+You can also pass one task. The lead waits for its team, reads their messages, and then stops.
+
+```bash
+uv run python 09-agent-teams/agent.py "spawn alice to write done.txt that says READY"
 ```
 
-## Message Types
+Expect: yellow `>` lines from the lead, lines such as `[alice] write_file: ...` from the teammate, then the team list.
 
-| Type | Purpose |
-|------|---------|
-| `message` | Normal text message |
-| `broadcast` | Sent to all teammates |
-| `shutdown_request` | Request graceful shutdown (used in module 10) |
-| `shutdown_response` | Approve/reject shutdown (used in module 10) |
-| `plan_approval_response` | Approve/reject plan (used in module 10) |
+## What to watch
+1. Each teammate prints its own lines with its name in front. They run at the same time as the lead.
+2. Look in `.team/inbox/`. Each agent has one file. A message stays there until the owner reads it.
+3. Look in `.team/config.json`. It lists each teammate with its role and status.
+4. A teammate stops when its model has nothing more to do, or after 30 steps.
+
+## The idea in one picture
+
+```text
+lead --spawn--> alice (own loop, own chat)
+lead --spawn--> bob   (own loop, own chat)
+
+send_message("alice", ...)  -> add a line to .team/inbox/alice.jsonl
+alice reads her inbox       -> gets every line, file is cleared
+```
+
+## What changed from 08
+
+| Part | 08 | 09 |
+| --- | --- | --- |
+| Agents | One agent with helper threads | A lead and named teammates |
+| Talk | A note queue back to the agent | An inbox file for each agent |
+| Life | Start, run, report | Spawn, work, idle, spawn again |
+| Name | No name | A name and a role, such as alice the coder |
+
+The message types are `message` (to one agent) and `broadcast` (to the whole team). Module 10 adds more types for its protocols.
 
 ## Files
+| File | What it holds |
+| --- | --- |
+| [agent.py](./agent.py) | The lead loop, `MessageBus`, `TeammateManager` and the teammate loop |
+| [GUIDE.md](./GUIDE.md) | A slower walk through the code |
+| [EXERCISES.md](./EXERCISES.md) | Four things to try |
 
-| File | Lines | Description |
-|------|-------|-------------|
-| [`agent.py`](./agent.py) | ~410 | Lead agent with TeammateManager and MessageBus |
+## Where to go next
+Next: [10: Team protocols](../10-team-protocols/README.md).
 
-## Next Module
-
-Ready for team protocols? → [10: Team Protocols](../10-team-protocols/README.md)
+### In the real Claude Code
+Claude Code can hand work to subagents. Each subagent has its own context window and its own system prompt. You can write your own as Markdown files in `.claude/agents/`. Read the [Claude Code docs](https://code.claude.com/docs) to see how it runs more than one agent.

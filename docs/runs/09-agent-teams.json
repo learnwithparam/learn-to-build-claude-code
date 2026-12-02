@@ -1,0 +1,11 @@
+{
+  "name": "09-agent-teams",
+  "ok": true,
+  "date": "2026-12-03",
+  "models": [
+    "anthropic/claude-haiku-5-5"
+  ],
+  "calls": 8,
+  "cost_usd": 0.001404,
+  "error": ""
+}

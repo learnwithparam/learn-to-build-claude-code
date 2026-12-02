@@ -1,523 +1,256 @@
-#!/usr/bin/env python3
-"""
-05 SUBAGENTS & SKILLS (Part 1) — Subagent Mechanism
+"""05 part 1: Subagents. The Task tool runs a helper agent with its own fresh chat.
 
-Core Philosophy: "Divide and Conquer with Context Isolation"
-=============================================================
-v4 added planning. But for large tasks like "explore the codebase then
-refactor auth", a single agent hits problems:
-
-The Problem - Context Pollution:
--------------------------------
-    Single-Agent History:
-      [exploring...] cat file1.py -> 500 lines
-      ... 15 more files ...
-      [now refactoring...] "Wait, what did file1 contain?"
-
-The Solution - Subagents with Isolated Context:
-----------------------------------------------
-    Main Agent History:
-      [Task: explore codebase]
-        -> Subagent explores 20 files (in its own context)
-        -> Returns ONLY: "Auth in src/auth/, DB in src/models/"
-      [now refactoring with clean context]
-
-Each subagent has:
-  1. Its own fresh message history
-  2. Filtered tools (explore can't write)
-  3. Specialized system prompt
-  4. Returns only final summary to parent
-
-Usage:
+Run it:
     uv run python 05-subagents-and-skills/subagent.py
+    uv run python 05-subagents-and-skills/subagent.py "use an explore subagent to list the files here"
 """
 
-import json
-import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
-from dotenv import load_dotenv
-from litellm import completion
-
-load_dotenv(override=True)
-
-# =============================================================================
-# Configuration
-# =============================================================================
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import llm  # noqa: E402
 
 WORKDIR = Path.cwd()
-MODEL = os.getenv("MODEL_ID", "anthropic/claude-3-5-sonnet-20241022")
-os.environ.setdefault("LITELLM_LOG", "ERROR")
-
-
-# =============================================================================
-# Agent Type Registry
-# =============================================================================
+MAX_SUBAGENT_TURNS = 30
 
 AGENT_TYPES = {
     "explore": {
-        "description": "Read-only agent for exploring code, finding files, searching",
+        "description": "Reads and searches. Never changes files.",
         "tools": ["bash", "read_file"],
-        "prompt": "You are an exploration agent. Search and analyze, but never modify files. Return a concise summary.",
+        "prompt": "Search and read, but never change a file.",
     },
     "code": {
-        "description": "Full agent for implementing features and fixing bugs",
-        "tools": "*",
-        "prompt": "You are a coding agent. Implement the requested changes efficiently.",
+        "description": "Writes and edits files to build or fix something.",
+        "tools": ["bash", "read_file", "write_file", "edit_file"],
+        "prompt": "Make the change you are asked for, with as few steps as you can.",
     },
     "plan": {
-        "description": "Planning agent for designing implementation strategies",
+        "description": "Reads the code and writes a numbered plan. Never changes files.",
         "tools": ["bash", "read_file"],
-        "prompt": "You are a planning agent. Analyze the codebase and output a numbered implementation plan. Do NOT make changes.",
+        "prompt": "Read what you need, then write a numbered plan. Do not change any file.",
     },
 }
 
+
 def get_agent_descriptions() -> str:
-    """Generate agent type descriptions for the Task tool."""
-    return "\n".join(
-        f"- {name}: {cfg['description']}"
-        for name, cfg in AGENT_TYPES.items()
-    )
+    return "\n".join(f"- {name}: {kind['description']}" for name, kind in AGENT_TYPES.items())
 
-
-# =============================================================================
-# TodoManager
-# =============================================================================
 
 class TodoManager:
+    """The plan from module 04: at most 20 items, and one in_progress at a time."""
+
+    MAX_ITEMS = 20
+    STATUSES = ("pending", "in_progress", "completed")
+
     def __init__(self):
         self.items = []
 
     def update(self, items: list) -> str:
-        validated = []
-        in_progress = 0
-        for i, item in enumerate(items):
+        if len(items) > self.MAX_ITEMS:
+            raise ValueError(f"Keep the list to {self.MAX_ITEMS} items or fewer.")
+        checked = []
+        for number, item in enumerate(items, 1):
             content = str(item.get("content", "")).strip()
             status = str(item.get("status", "pending")).lower()
-            active = str(item.get("activeForm", "")).strip()
-
-            if not content or not active:
-                raise ValueError(f"Item {i}: content and activeForm required")
-            if status not in ("pending", "in_progress", "completed"):
-                raise ValueError(f"Item {i}: invalid status")
-            if status == "in_progress":
-                in_progress += 1
-
-            validated.append({
-                "content": content,
-                "status": status,
-                "activeForm": active
-            })
-
-        if in_progress > 1:
-            raise ValueError("Only one task can be in_progress")
-
-        self.items = validated[:20]
+            active_form = str(item.get("activeForm", "")).strip()
+            if not content or not active_form:
+                raise ValueError(f"Item {number} needs content and activeForm.")
+            if status not in self.STATUSES:
+                raise ValueError(f"Item {number} has an unknown status '{status}'.")
+            checked.append({"content": content, "status": status, "activeForm": active_form})
+        if sum(item["status"] == "in_progress" for item in checked) > 1:
+            raise ValueError("Only one item can be in_progress at a time.")
+        self.items = checked
         return self.render()
 
     def render(self) -> str:
         if not self.items:
             return "No todos."
-        lines = []
-        for t in self.items:
-            mark = "[x]" if t["status"] == "completed" else \
-                   "[>]" if t["status"] == "in_progress" else "[ ]"
-            lines.append(f"{mark} {t['content']}")
-        done = sum(1 for t in self.items if t["status"] == "completed")
-        return "\n".join(lines) + f"\n({done}/{len(self.items)} done)"
+        marks = {"completed": "[x]", "in_progress": "[>]", "pending": "[ ]"}
+        lines = [f"{marks[item['status']]} {item['content']}" for item in self.items]
+        done = sum(item["status"] == "completed" for item in self.items)
+        return "\n".join(lines) + f"\n({done}/{len(self.items)} completed)"
 
 
 TODO = TodoManager()
 
-
-# =============================================================================
-# System Prompt
-# =============================================================================
-
-SYSTEM_PROMPT = f"""You are a coding agent at {WORKDIR}.
-
-Loop: plan -> act with tools -> report.
-
-You can spawn subagents for complex subtasks:
+SYSTEM = f"""You are a coding agent in {WORKDIR}.
+Work like this: plan, act with tools, report.
+You can hand a focused job to a subagent with the Task tool:
 {get_agent_descriptions()}
+Use TodoWrite to track work with more than one step.
+Use tools instead of long answers. At the end, say in short what changed."""
 
-Rules:
-- Use Task tool for subtasks that need focused exploration or implementation
-- Use TodoWrite to track multi-step work
-- Prefer tools over prose. Act, don't just explain.
-- After finishing, summarize what changed."""
-
-
-# =============================================================================
-# Tools Definition
-# =============================================================================
+TODO_ITEM = {
+    "type": "object",
+    "properties": {
+        "content": {"type": "string"},
+        "status": {"type": "string", "enum": list(TodoManager.STATUSES)},
+        "activeForm": {"type": "string"},
+    },
+    "required": ["content", "status", "activeForm"],
+}
 
 BASE_TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "bash",
-            "description": "Run shell command.",
-            "parameters": {
-                "type": "object",
-                "properties": {"command": {"type": "string"}},
-                "required": ["command"]
-            }
-        }
-    },
+    llm.tool("bash", "Run a shell command.", command={"type": "string"}),
     {
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read file contents.",
+            "description": "Read a file. Pass limit to read only the first lines.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "limit": {"type": "integer"}
-                },
-                "required": ["path"]
-            }
-        }
+                "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}},
+                "required": ["path"],
+            },
+        },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "write_file",
-            "description": "Write to file.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "content": {"type": "string"}
-                },
-                "required": ["path", "content"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "edit_file",
-            "description": "Replace exact text in file.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "old_text": {"type": "string"},
-                    "new_text": {"type": "string"}
-                },
-                "required": ["path", "old_text", "new_text"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "TodoWrite",
-            "description": "Update task list.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "items": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "content": {"type": "string"},
-                                "status": {
-                                    "type": "string",
-                                    "enum": ["pending", "in_progress", "completed"]
-                                },
-                                "activeForm": {"type": "string"}
-                            },
-                            "required": ["content", "status", "activeForm"]
-                        }
-                    }
-                },
-                "required": ["items"]
-            }
-        }
-    },
+    llm.tool("write_file", "Write a whole file.", path={"type": "string"}, content={"type": "string"}),
+    llm.tool(
+        "edit_file",
+        "Replace one exact piece of text in a file.",
+        path={"type": "string"},
+        old_text={"type": "string"},
+        new_text={"type": "string"},
+    ),
+    llm.tool("TodoWrite", "Replace the whole to-do list.", items={"type": "array", "items": TODO_ITEM}),
 ]
 
-TASK_TOOL = {
-    "type": "function",
-    "function": {
-        "name": "Task",
-        "description": f"""Spawn a subagent for a focused subtask.
+TASK_TOOL = llm.tool(
+    "Task",
+    "Start a subagent for one focused job. It gets a fresh chat and cannot see this one, "
+    "so put everything it needs in the prompt. Only its final summary comes back.\n"
+    f"Agent types:\n{get_agent_descriptions()}",
+    description={"type": "string", "description": "A short name for the job, three to five words"},
+    prompt={"type": "string", "description": "Full instructions for the subagent"},
+    agent_type={"type": "string", "enum": list(AGENT_TYPES)},
+)
 
-Subagents run in ISOLATED context - they don't see parent's history.
-Use this to keep the main conversation clean.
-
-Agent types:
-{get_agent_descriptions()}
-
-Example uses:
-- Task(explore): "Find all files using the auth module"
-- Task(plan): "Design a migration strategy for the database"
-- Task(code): "Implement the user registration form"
-""",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "description": {
-                    "type": "string",
-                    "description": "Short task name (3-5 words) for progress display"
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "Detailed instructions for the subagent"
-                },
-                "agent_type": {
-                    "type": "string",
-                    "enum": list(AGENT_TYPES.keys()),
-                    "description": "Type of agent to spawn"
-                }
-            },
-            "required": ["description", "prompt", "agent_type"]
-        }
-    }
-}
-
-ALL_TOOLS = BASE_TOOLS + [TASK_TOOL]
+TOOLS = BASE_TOOLS + [TASK_TOOL]
 
 
-def get_tools_for_agent(agent_type: str) -> list:
-    """Filter tools based on agent type."""
-    allowed = AGENT_TYPES.get(agent_type, {}).get("tools", "*")
-    if allowed == "*":
-        return BASE_TOOLS  # All base tools, but NOT Task (prevent infinite recursion)
-    return [t for t in BASE_TOOLS if t["function"]["name"] in allowed]
+def safe_path(path: str) -> Path:
+    full = (WORKDIR / path).resolve()
+    if not full.is_relative_to(WORKDIR):
+        raise ValueError(f"{path} is outside the work folder.")
+    return full
 
 
-# =============================================================================
-# Tool Implementations
-# =============================================================================
-
-def safe_path(p: str) -> Path:
-    path = (WORKDIR / p).resolve()
-    if not path.is_relative_to(WORKDIR):
-        raise ValueError(f"Path escapes workspace: {p}")
-    return path
-
-def run_bash(cmd: str) -> str:
-    if any(d in cmd for d in ["rm -rf /", "sudo", "shutdown"]):
-        return "Error: Dangerous command"
+def run_bash(command: str) -> str:
+    if any(word in command for word in ("rm -rf /", "sudo", "shutdown", "reboot")):
+        return "Error: that command is blocked."
     try:
-        r = subprocess.run(cmd, shell=True, cwd=WORKDIR, capture_output=True, text=True, timeout=60)
-        return ((r.stdout + r.stderr).strip() or "(no output)")[:50000]
-    except Exception as e:
-        return f"Error: {e}"
+        done = subprocess.run(command, shell=True, cwd=WORKDIR, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return "Error: the command ran for more than 60 seconds."
+    return (done.stdout + done.stderr).strip()[:50_000] or "(no output)"
 
-def run_read(path: str, limit: int = None) -> str:
-    try:
-        lines = safe_path(path).read_text().splitlines()
-        if limit and limit < len(lines):
-            lines = lines[:limit] + [f"... ({len(lines) - limit} more)"]
-        return "\n".join(lines)[:50000]
-    except Exception as e:
-        return f"Error: {e}"
+
+def run_read(path: str, limit: int | None = None) -> str:
+    lines = safe_path(path).read_text().splitlines()
+    if limit and limit < len(lines):
+        lines = lines[:limit] + [f"... ({len(lines) - limit} more lines)"]
+    return "\n".join(lines)[:50_000]
+
 
 def run_write(path: str, content: str) -> str:
-    try:
-        fp = safe_path(path)
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_text(content)
-        return f"Wrote {len(content)} bytes to {path}"
-    except Exception as e:
-        return f"Error: {e}"
+    target = safe_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content)
+    return f"Wrote {len(content)} characters to {path}"
+
 
 def run_edit(path: str, old_text: str, new_text: str) -> str:
-    try:
-        fp = safe_path(path)
-        text = fp.read_text()
-        if old_text not in text:
-            return f"Error: Text not found in {path}"
-        fp.write_text(text.replace(old_text, new_text, 1))
-        return f"Edited {path}"
-    except Exception as e:
-        return f"Error: {e}"
+    target = safe_path(path)
+    text = target.read_text()
+    if old_text not in text:
+        return f"Error: the text was not found in {path}"
+    target.write_text(text.replace(old_text, new_text, 1))
+    return f"Edited {path}"
+
 
 def run_todo(items: list) -> str:
-    try:
-        return TODO.update(items)
-    except Exception as e:
-        return f"Error: {e}"
+    return TODO.update(items)
+
 
 def run_task(description: str, prompt: str, agent_type: str) -> str:
-    """
-    Execute a subagent task with isolated context.
-
-    This is the core of the subagent mechanism:
-    1. Create isolated message history.
-    2. Use agent-specific system prompt.
-    3. Filter available tools based on agent type.
-    4. Run the loop silently.
-    5. Return ONLY the final text.
-    """
+    """Run a new agent loop with its own messages. Only its last answer goes back."""
     if agent_type not in AGENT_TYPES:
-        return f"Error: Unknown agent type '{agent_type}'"
-
-    config = AGENT_TYPES[agent_type]
-    sub_system = f"""You are a {agent_type} subagent at {WORKDIR}.
-
-{config["prompt"]}
-
-Complete the task and return a clear, concise summary."""
-
-    sub_tools = get_tools_for_agent(agent_type)
-    sub_messages = [
-        {"role": "system", "content": sub_system},
-        {"role": "user", "content": prompt}
+        return f"Error: unknown agent type '{agent_type}'."
+    kind = AGENT_TYPES[agent_type]
+    tools = [tool for tool in BASE_TOOLS if tool["function"]["name"] in kind["tools"]]
+    messages = [
+        {"role": "system", "content": f"You are a {agent_type} subagent in {WORKDIR}. {kind['prompt']} "
+         "End with a short summary of what you found or did."},
+        {"role": "user", "content": prompt},
     ]
+    print(f"\033[35m  [{agent_type}] {description}\033[0m")
+    for _ in range(MAX_SUBAGENT_TURNS):
+        reply = llm.chat(messages=messages, tools=tools)
+        messages.append(reply.message)
+        if not reply.tool_calls:
+            return reply.text or "(the subagent sent no text)"
+        for call in reply.tool_calls:
+            print(f"\033[35m  [{agent_type}] > {call.name}\033[0m")
+            messages.append(llm.tool_result(call, run_tool(call, kind["tools"])))
+    return f"Error: the subagent stopped after {MAX_SUBAGENT_TURNS} turns."
 
-    MAX_TURNS = 30
-    print(f"  [{agent_type}] {description}")
-    start = time.time()
-    tool_count = 0
-    turns = 0
 
+TOOL_HANDLERS = {
+    "bash": run_bash,
+    "read_file": run_read,
+    "write_file": run_write,
+    "edit_file": run_edit,
+    "TodoWrite": run_todo,
+    "Task": run_task,
+}
+
+
+def run_tool(call: llm.ToolCall, allowed) -> str:
+    if call.name not in allowed:
+        return f"Error: this agent cannot use {call.name}."
+    try:
+        return TOOL_HANDLERS[call.name](**call.args)
+    except Exception as error:
+        return f"Error: {error}"
+
+
+def agent_loop(messages: list) -> str:
     while True:
-        turns += 1
-        if turns > MAX_TURNS:
-            return f"Error: Subagent hit {MAX_TURNS}-turn safety limit."
-
-        response = completion(
-            model=MODEL,
-            messages=sub_messages,
-            tools=sub_tools,
-        )
-
-        message = response.choices[0].message
-        sub_messages.append(message.model_dump(exclude_unset=True))
-
-        if not message.tool_calls:
-            break
-
-        for tc in message.tool_calls:
-            tool_count += 1
-            try:
-                args = json.loads(tc.function.arguments)
-                output = execute_tool(tc.function.name, args)
-            except Exception as e:
-                output = str(e)
-
-            elapsed = time.time() - start
-            sys.stdout.write(f"\r  [{agent_type}] {description} ... {tool_count} tools, {elapsed:.1f}s")
-            sys.stdout.flush()
-
-            sub_messages.append({
-                "role": "tool",
-                "tool_call_id": tc.id,
-                "name": tc.function.name,
-                "content": str(output)
-            })
-
-    elapsed = time.time() - start
-    sys.stdout.write(f"\r  [{agent_type}] {description} - done ({tool_count} tools, {elapsed:.1f}s)\n")
-
-    return message.content or "(subagent returned no text)"
+        reply = llm.chat(messages=messages, tools=TOOLS)
+        messages.append(reply.message)
+        if not reply.tool_calls:
+            return reply.text
+        for call in reply.tool_calls:
+            print(f"\033[33m> {call.name}\033[0m")
+            output = run_tool(call, TOOL_HANDLERS)
+            print(output[:300])
+            messages.append(llm.tool_result(call, output))
 
 
-def execute_tool(name: str, args: dict) -> str:
-    if name == "bash":
-        return run_bash(args["command"])
-    elif name == "read_file":
-        return run_read(args["path"], args.get("limit"))
-    elif name == "write_file":
-        return run_write(args["path"], args["content"])
-    elif name == "edit_file":
-        return run_edit(args["path"], args["old_text"], args["new_text"])
-    elif name == "TodoWrite":
-        return run_todo(args["items"])
-    elif name == "Task":
-        return run_task(args["description"], args["prompt"], args["agent_type"])
-    return f"Unknown tool: {name}"
-
-
-# =============================================================================
-# Main Agent Loop
-# =============================================================================
-
-def agent_loop(messages: list) -> list:
-    """Main agent loop with subagent support."""
-    while True:
-        response = completion(
-            model=MODEL,
-            messages=messages,
-            tools=ALL_TOOLS,
-        )
-
-        message = response.choices[0].message
-        messages.append(message.model_dump(exclude_unset=True))
-
-        if message.content:
-            print(f"\033[32m{message.content}\033[0m")
-
-        if not message.tool_calls:
-            return messages
-
-        for tc in message.tool_calls:
-            if tc.function.name == "Task":
-                try:
-                    args = json.loads(tc.function.arguments)
-                    print(f"\n> Task: {args.get('description', 'subtask')}")
-                except:
-                    print(f"\n> Task: <invalid arguments>")
-            else:
-                print(f"\n> {tc.function.name}")
-
-            try:
-                args = json.loads(tc.function.arguments)
-                output = execute_tool(tc.function.name, args)
-            except Exception as e:
-                output = f"Invalid arguments: {e}"
-
-            if tc.function.name != "Task":
-                preview = output[:200] + "..." if len(output) > 200 else output
-                print(f"  {preview}")
-
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tc.id,
-                "name": tc.function.name,
-                "content": str(output)
-            })
-
-
-# =============================================================================
-# Main REPL
-# =============================================================================
-
-def main():
-    print(f"Subagents Model 05 - {WORKDIR}")
-    print(f"Agent types: {', '.join(AGENT_TYPES.keys())}")
-    print("Type 'exit' to quit.\n")
-
-    history = [{"role": "system", "content": SYSTEM_PROMPT}]
-
+def main() -> None:
+    history = [{"role": "system", "content": SYSTEM}]
+    if len(sys.argv) > 1:
+        history.append({"role": "user", "content": " ".join(sys.argv[1:])})
+        print(agent_loop(history))
+        return
+    print(f"05 subagents in {WORKDIR}. Agent types: {', '.join(AGENT_TYPES)}. Type q to quit.")
     while True:
         try:
-            user_input = input("\033[36m>> \033[0m").strip()
+            task = input("\033[36m>> \033[0m").strip()
         except (EOFError, KeyboardInterrupt):
             break
-
-        if not user_input or user_input.lower() in ("exit", "quit", "q"):
+        if task.lower() in ("q", "quit", "exit"):
             break
-
-        history.append({"role": "user", "content": user_input})
-
-        try:
-            agent_loop(history)
-        except Exception as e:
-            print(f"Error: {e}")
-
-        print()
+        if task:
+            history.append({"role": "user", "content": task})
+            print(agent_loop(history))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except llm.SetupError as error:
+        sys.exit(str(error))

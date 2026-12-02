@@ -1,119 +1,75 @@
-#!/usr/bin/env python3
-"""
-12: Worktree Isolation — Git Worktrees Per Task
+"""12: Worktree isolation. Each task gets its own git worktree, so edits never collide.
 
-Directory-level isolation for parallel task execution.
-Tasks are the control plane and worktrees are the execution plane.
+The task board says what to do. The worktrees are where it gets done.
+An event log records every step.
 
-The final module combines everything: task management, worktree creation,
-scoped command execution, and lifecycle events for observability.
-
-Usage:
+Run it inside a git repo with at least one commit:
     uv run python 12-worktree-isolation/agent.py
+    uv run python 12-worktree-isolation/agent.py "make a task and a worktree for it"
 """
 
 import json
-import os
 import re
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from dotenv import load_dotenv
-from litellm import completion
-
-load_dotenv(override=True)
-
-os.environ.setdefault("LITELLM_LOG", "ERROR")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import llm  # noqa: E402
 
 WORKDIR = Path.cwd()
-MODEL = os.getenv("MODEL_ID", "anthropic/claude-3-5-sonnet-20241022")
 
 
 def detect_repo_root(cwd: Path) -> Path | None:
-    """Return git repo root if cwd is inside a repo, else None."""
+    """The top folder of the git repo around cwd, or None outside a repo."""
     try:
-        r = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=10,
+        done = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True, timeout=10
         )
-        if r.returncode != 0:
-            return None
-        root = Path(r.stdout.strip())
-        return root if root.exists() else None
-    except Exception:
+    except (OSError, subprocess.TimeoutExpired):
         return None
+    return Path(done.stdout.strip()) if done.returncode == 0 else None
 
 
 REPO_ROOT = detect_repo_root(WORKDIR) or WORKDIR
 
-SYSTEM_PROMPT = (
-    f"You are a coding agent at {WORKDIR}. "
-    "Use task + worktree tools for multi-task work. "
-    "For parallel or risky changes: create tasks, allocate worktree lanes, "
-    "run commands in those lanes, then choose keep/remove for closeout. "
-    "Use worktree_events when you need lifecycle visibility."
+SYSTEM = (
+    f"You are a coding agent in {WORKDIR}. For each piece of work, make a task, "
+    "make a worktree for it and run commands in that worktree. "
+    "When done, keep or remove the worktree. Be brief."
 )
 
 
-# -- EventBus: append-only lifecycle events for observability --
 class EventBus:
-    def __init__(self, event_log_path: Path):
-        self.path = event_log_path
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.path.exists():
-            self.path.write_text("")
+    """An append-only log of what happened to tasks and worktrees."""
 
-    def emit(
-        self,
-        event: str,
-        task: dict | None = None,
-        worktree: dict | None = None,
-        error: str | None = None,
-    ):
-        payload = {
-            "event": event,
-            "ts": time.time(),
-            "task": task or {},
-            "worktree": worktree or {},
-        }
+    def __init__(self, path: Path):
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.touch()
+
+    def emit(self, event: str, task: dict | None = None, worktree: dict | None = None, error: str = "") -> None:
+        payload = {"event": event, "ts": time.time(), "task": task or {}, "worktree": worktree or {}}
         if error:
             payload["error"] = error
-        with self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(payload) + "\n")
+        with self.path.open("a") as log:
+            log.write(json.dumps(payload) + "\n")
 
     def list_recent(self, limit: int = 20) -> str:
-        n = max(1, min(int(limit or 20), 200))
-        lines = self.path.read_text(encoding="utf-8").splitlines()
-        recent = lines[-n:]
-        items = []
-        for line in recent:
-            try:
-                items.append(json.loads(line))
-            except Exception:
-                items.append({"event": "parse_error", "raw": line})
-        return json.dumps(items, indent=2)
+        count = max(1, min(int(limit), 200))
+        lines = self.path.read_text().splitlines()[-count:]
+        return json.dumps([json.loads(line) for line in lines], indent=2)
 
 
-# -- TaskManager: persistent task board with optional worktree binding --
 class TaskManager:
+    """The task board. One JSON file per task, with an optional worktree name."""
+
     def __init__(self, tasks_dir: Path):
         self.dir = tasks_dir
         self.dir.mkdir(parents=True, exist_ok=True)
-        self._next_id = self._max_id() + 1
-
-    def _max_id(self) -> int:
-        ids = []
-        for f in self.dir.glob("task_*.json"):
-            try:
-                ids.append(int(f.stem.split("_")[1]))
-            except Exception:
-                pass
-        return max(ids) if ids else 0
+        ids = [int(p.stem.split("_")[1]) for p in self.dir.glob("task_*.json")]
+        self._next_id = max(ids, default=0) + 1
 
     def _path(self, task_id: int) -> Path:
         return self.dir / f"task_{task_id}.json"
@@ -124,24 +80,19 @@ class TaskManager:
             raise ValueError(f"Task {task_id} not found")
         return json.loads(path.read_text())
 
-    def _save(self, task: dict):
-        self._path(task["id"]).write_text(json.dumps(task, indent=2))
+    def _save(self, task: dict) -> str:
+        task["updated_at"] = time.time()
+        text = json.dumps(task, indent=2)
+        self._path(task["id"]).write_text(text)
+        return text
 
     def create(self, subject: str, description: str = "") -> str:
         task = {
-            "id": self._next_id,
-            "subject": subject,
-            "description": description,
-            "status": "pending",
-            "owner": "",
-            "worktree": "",
-            "blockedBy": [],
-            "created_at": time.time(),
-            "updated_at": time.time(),
+            "id": self._next_id, "subject": subject, "description": description,
+            "status": "pending", "owner": "", "worktree": "", "blockedBy": [], "created_at": time.time(),
         }
-        self._save(task)
         self._next_id += 1
-        return json.dumps(task, indent=2)
+        return self._save(task)
 
     def get(self, task_id: int) -> str:
         return json.dumps(self._load(task_id), indent=2)
@@ -157,9 +108,7 @@ class TaskManager:
             task["status"] = status
         if owner is not None:
             task["owner"] = owner
-        task["updated_at"] = time.time()
-        self._save(task)
-        return json.dumps(task, indent=2)
+        return self._save(task)
 
     def bind_worktree(self, task_id: int, worktree: str, owner: str = "") -> str:
         task = self._load(task_id)
@@ -168,42 +117,29 @@ class TaskManager:
             task["owner"] = owner
         if task["status"] == "pending":
             task["status"] = "in_progress"
-        task["updated_at"] = time.time()
-        self._save(task)
-        return json.dumps(task, indent=2)
+        return self._save(task)
 
     def unbind_worktree(self, task_id: int) -> str:
         task = self._load(task_id)
         task["worktree"] = ""
-        task["updated_at"] = time.time()
-        self._save(task)
-        return json.dumps(task, indent=2)
+        return self._save(task)
 
     def list_all(self) -> str:
-        tasks = []
-        for f in sorted(self.dir.glob("task_*.json")):
-            tasks.append(json.loads(f.read_text()))
+        tasks = [json.loads(p.read_text()) for p in sorted(self.dir.glob("task_*.json"))]
         if not tasks:
             return "No tasks."
         lines = []
-        for t in tasks:
-            marker = {
-                "pending": "[ ]",
-                "in_progress": "[>]",
-                "completed": "[x]",
-            }.get(t["status"], "[?]")
-            owner = f" owner={t['owner']}" if t.get("owner") else ""
-            wt = f" wt={t['worktree']}" if t.get("worktree") else ""
-            lines.append(f"{marker} #{t['id']}: {t['subject']}{owner}{wt}")
+        for task in tasks:
+            marker = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}.get(task["status"], "[?]")
+            owner = f" owner={task['owner']}" if task.get("owner") else ""
+            worktree = f" wt={task['worktree']}" if task.get("worktree") else ""
+            lines.append(f"{marker} #{task['id']}: {task['subject']}{owner}{worktree}")
         return "\n".join(lines)
 
 
-TASKS = TaskManager(REPO_ROOT / ".tasks")
-EVENTS = EventBus(REPO_ROOT / ".worktrees" / "events.jsonl")
-
-
-# -- WorktreeManager: create/list/run/remove git worktrees + lifecycle index --
 class WorktreeManager:
+    """Make, use and remove git worktrees. `.worktrees/index.json` remembers each one."""
+
     def __init__(self, repo_root: Path, tasks: TaskManager, events: EventBus):
         self.repo_root = repo_root
         self.tasks = tasks
@@ -212,250 +148,151 @@ class WorktreeManager:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.index_path = self.dir / "index.json"
         if not self.index_path.exists():
-            self.index_path.write_text(json.dumps({"worktrees": []}, indent=2))
-        self.git_available = self._is_git_repo()
+            self._save_index({"worktrees": []})
 
-    def _is_git_repo(self) -> bool:
+    def git_problem(self) -> str:
+        """Why worktrees cannot work here, or an empty string when they can."""
+        fix = "git init && git commit --allow-empty -m start"
         try:
-            r = subprocess.run(
-                ["git", "rev-parse", "--is-inside-work-tree"],
-                cwd=self.repo_root,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            return r.returncode == 0
-        except Exception:
-            return False
+            self._run_git(["rev-parse", "--is-inside-work-tree"])
+        except (OSError, RuntimeError):
+            return f"Module 12 needs a git repo. Run it inside one, or make one here: {fix}"
+        try:
+            self._run_git(["rev-parse", "--verify", "HEAD"])
+        except RuntimeError:
+            return "This git repo has no commit yet. Make one first: git commit --allow-empty -m start"
+        return ""
 
     def _run_git(self, args: list[str]) -> str:
-        if not self.git_available:
-            raise RuntimeError("Not in a git repository. worktree tools require git.")
-        r = subprocess.run(
-            ["git", *args],
-            cwd=self.repo_root,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if r.returncode != 0:
-            msg = (r.stdout + r.stderr).strip()
-            raise RuntimeError(msg or f"git {' '.join(args)} failed")
-        return (r.stdout + r.stderr).strip() or "(no output)"
+        done = subprocess.run(["git", *args], cwd=self.repo_root, capture_output=True, text=True, timeout=120)
+        output = (done.stdout + done.stderr).strip()
+        if done.returncode != 0:
+            raise RuntimeError(output or f"git {' '.join(args)} failed")
+        return output or "(no output)"
 
     def _load_index(self) -> dict:
         return json.loads(self.index_path.read_text())
 
-    def _save_index(self, data: dict):
+    def _save_index(self, data: dict) -> None:
         self.index_path.write_text(json.dumps(data, indent=2))
 
     def _find(self, name: str) -> dict | None:
-        idx = self._load_index()
-        for wt in idx.get("worktrees", []):
-            if wt.get("name") == name:
-                return wt
-        return None
+        return next((wt for wt in self._load_index()["worktrees"] if wt["name"] == name), None)
 
-    def _validate_name(self, name: str):
-        if not re.fullmatch(r"[A-Za-z0-9._-]{1,40}", name or ""):
-            raise ValueError(
-                "Invalid worktree name. Use 1-40 chars: letters, numbers, ., _, -"
-            )
+    def _set_status(self, name: str, status: str) -> dict | None:
+        index = self._load_index()
+        found = None
+        for item in index["worktrees"]:
+            if item["name"] == name:
+                item["status"] = status
+                item[f"{status}_at"] = time.time()
+                found = item
+        self._save_index(index)
+        return found
+
+    def _validate_name(self, name: str) -> None:
+        """Only safe names, so a name can never point outside `.worktrees/`."""
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,40}", name or "") or name in (".", ".."):
+            raise ValueError("Invalid worktree name. Use 1 to 40 letters, numbers, dots, dashes or underscores.")
 
     def create(self, name: str, task_id: int = None, base_ref: str = "HEAD") -> str:
         self._validate_name(name)
         if self._find(name):
-            raise ValueError(f"Worktree '{name}' already exists in index")
+            raise ValueError(f"Worktree '{name}' is already in the index")
         if task_id is not None and not self.tasks.exists(task_id):
             raise ValueError(f"Task {task_id} not found")
-
+        task = {"id": task_id} if task_id is not None else {}
         path = self.dir / name
         branch = f"wt/{name}"
-        self.events.emit(
-            "worktree.create.before",
-            task={"id": task_id} if task_id is not None else {},
-            worktree={"name": name, "base_ref": base_ref},
-        )
+        self.events.emit("worktree.create.before", task, {"name": name, "base_ref": base_ref})
         try:
             self._run_git(["worktree", "add", "-b", branch, str(path), base_ref])
-
-            entry = {
-                "name": name,
-                "path": str(path),
-                "branch": branch,
-                "task_id": task_id,
-                "status": "active",
-                "created_at": time.time(),
-            }
-
-            idx = self._load_index()
-            idx["worktrees"].append(entry)
-            self._save_index(idx)
-
-            if task_id is not None:
-                self.tasks.bind_worktree(task_id, name)
-
-            self.events.emit(
-                "worktree.create.after",
-                task={"id": task_id} if task_id is not None else {},
-                worktree={
-                    "name": name,
-                    "path": str(path),
-                    "branch": branch,
-                    "status": "active",
-                },
-            )
-            return json.dumps(entry, indent=2)
-        except Exception as e:
-            self.events.emit(
-                "worktree.create.failed",
-                task={"id": task_id} if task_id is not None else {},
-                worktree={"name": name, "base_ref": base_ref},
-                error=str(e),
-            )
+        except Exception as error:
+            self.events.emit("worktree.create.failed", task, {"name": name, "base_ref": base_ref}, str(error))
             raise
+        entry = {
+            "name": name, "path": str(path), "branch": branch, "task_id": task_id,
+            "status": "active", "created_at": time.time(),
+        }
+        index = self._load_index()
+        index["worktrees"].append(entry)
+        self._save_index(index)
+        if task_id is not None:
+            self.tasks.bind_worktree(task_id, name)
+        self.events.emit("worktree.create.after", task, {"name": name, "path": str(path), "branch": branch})
+        return json.dumps(entry, indent=2)
 
     def list_all(self) -> str:
-        idx = self._load_index()
-        wts = idx.get("worktrees", [])
-        if not wts:
-            return "No worktrees in index."
+        worktrees = self._load_index()["worktrees"]
+        if not worktrees:
+            return "No worktrees in the index."
         lines = []
-        for wt in wts:
-            suffix = f" task={wt['task_id']}" if wt.get("task_id") else ""
-            lines.append(
-                f"[{wt.get('status', 'unknown')}] {wt['name']} -> "
-                f"{wt['path']} ({wt.get('branch', '-')}){suffix}"
-            )
+        for wt in worktrees:
+            task = f" task={wt['task_id']}" if wt.get("task_id") is not None else ""
+            lines.append(f"[{wt['status']}] {wt['name']} -> {wt['path']} ({wt['branch']}){task}")
         return "\n".join(lines)
 
-    def status(self, name: str) -> str:
+    def _path_of(self, name: str) -> Path:
         wt = self._find(name)
         if not wt:
-            return f"Error: Unknown worktree '{name}'"
+            raise ValueError(f"Unknown worktree '{name}'")
         path = Path(wt["path"])
         if not path.exists():
-            return f"Error: Worktree path missing: {path}"
-        r = subprocess.run(
-            ["git", "status", "--short", "--branch"],
-            cwd=path,
-            capture_output=True,
-            text=True,
-            timeout=60,
+            raise ValueError(f"Worktree folder is missing: {path}")
+        return path
+
+    def status(self, name: str) -> str:
+        done = subprocess.run(
+            ["git", "status", "--short", "--branch"], cwd=self._path_of(name), capture_output=True, text=True, timeout=60
         )
-        text = (r.stdout + r.stderr).strip()
-        return text or "Clean worktree"
+        return (done.stdout + done.stderr).strip() or "Clean worktree"
 
     def run(self, name: str, command: str) -> str:
-        dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
-        if any(d in command for d in dangerous):
-            return "Error: Dangerous command blocked"
-
-        wt = self._find(name)
-        if not wt:
-            return f"Error: Unknown worktree '{name}'"
-        path = Path(wt["path"])
-        if not path.exists():
-            return f"Error: Worktree path missing: {path}"
-
+        if any(bad in command for bad in ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]):
+            return "Error: dangerous command blocked"
+        path = self._path_of(name)
         try:
-            r = subprocess.run(
-                command,
-                shell=True,
-                cwd=path,
-                capture_output=True,
-                text=True,
-                timeout=300,
-            )
-            out = (r.stdout + r.stderr).strip()
-            return out[:50000] if out else "(no output)"
+            done = subprocess.run(command, shell=True, cwd=path, capture_output=True, text=True, timeout=300)
         except subprocess.TimeoutExpired:
-            return "Error: Timeout (300s)"
+            return "Error: the command ran for more than 300 seconds."
+        return (done.stdout + done.stderr).strip()[:50_000] or "(no output)"
 
     def remove(self, name: str, force: bool = False, complete_task: bool = False) -> str:
         wt = self._find(name)
         if not wt:
-            return f"Error: Unknown worktree '{name}'"
-
-        self.events.emit(
-            "worktree.remove.before",
-            task={"id": wt.get("task_id")} if wt.get("task_id") is not None else {},
-            worktree={"name": name, "path": wt.get("path")},
-        )
+            return f"Error: unknown worktree '{name}'"
+        task_id = wt.get("task_id")
+        task = {"id": task_id} if task_id is not None else {}
+        self.events.emit("worktree.remove.before", task, {"name": name, "path": wt["path"]})
         try:
-            args = ["worktree", "remove"]
-            if force:
-                args.append("--force")
-            args.append(wt["path"])
-            self._run_git(args)
-
-            if complete_task and wt.get("task_id") is not None:
-                task_id = wt["task_id"]
-                before = json.loads(self.tasks.get(task_id))
-                self.tasks.update(task_id, status="completed")
-                self.tasks.unbind_worktree(task_id)
-                self.events.emit(
-                    "task.completed",
-                    task={
-                        "id": task_id,
-                        "subject": before.get("subject", ""),
-                        "status": "completed",
-                    },
-                    worktree={"name": name},
-                )
-
-            idx = self._load_index()
-            for item in idx.get("worktrees", []):
-                if item.get("name") == name:
-                    item["status"] = "removed"
-                    item["removed_at"] = time.time()
-            self._save_index(idx)
-
-            self.events.emit(
-                "worktree.remove.after",
-                task={"id": wt.get("task_id")} if wt.get("task_id") is not None else {},
-                worktree={"name": name, "path": wt.get("path"), "status": "removed"},
-            )
-            return f"Removed worktree '{name}'"
-        except Exception as e:
-            self.events.emit(
-                "worktree.remove.failed",
-                task={"id": wt.get("task_id")} if wt.get("task_id") is not None else {},
-                worktree={"name": name, "path": wt.get("path")},
-                error=str(e),
-            )
+            self._run_git(["worktree", "remove", *(["--force"] if force else []), wt["path"]])
+        except Exception as error:
+            self.events.emit("worktree.remove.failed", task, {"name": name, "path": wt["path"]}, str(error))
             raise
+        if task_id is not None:
+            self.tasks.unbind_worktree(task_id)
+            if complete_task:
+                self.tasks.update(task_id, status="completed")
+                self.events.emit("task.completed", task, {"name": name})
+        self._set_status(name, "removed")
+        self.events.emit("worktree.remove.after", task, {"name": name, "path": wt["path"], "status": "removed"})
+        return f"Removed worktree '{name}'. Its branch {wt['branch']} is still there."
 
     def keep(self, name: str) -> str:
         wt = self._find(name)
         if not wt:
-            return f"Error: Unknown worktree '{name}'"
-
-        idx = self._load_index()
-        kept = None
-        for item in idx.get("worktrees", []):
-            if item.get("name") == name:
-                item["status"] = "kept"
-                item["kept_at"] = time.time()
-                kept = item
-        self._save_index(idx)
-
-        self.events.emit(
-            "worktree.keep",
-            task={"id": wt.get("task_id")} if wt.get("task_id") is not None else {},
-            worktree={
-                "name": name,
-                "path": wt.get("path"),
-                "status": "kept",
-            },
-        )
-        return json.dumps(kept, indent=2) if kept else f"Error: Unknown worktree '{name}'"
+            return f"Error: unknown worktree '{name}'"
+        kept = self._set_status(name, "kept")
+        task = {"id": wt["task_id"]} if wt.get("task_id") is not None else {}
+        self.events.emit("worktree.keep", task, {"name": name, "path": wt["path"], "status": "kept"})
+        return json.dumps(kept, indent=2)
 
 
+TASKS = TaskManager(REPO_ROOT / ".tasks")
+EVENTS = EventBus(REPO_ROOT / ".worktrees" / "events.jsonl")
 WORKTREES = WorktreeManager(REPO_ROOT, TASKS, EVENTS)
 
 
-# -- Base tools (kept minimal, same style as previous sessions) --
 def safe_path(p: str) -> Path:
     path = (WORKDIR / p).resolve()
     if not path.is_relative_to(WORKDIR):
@@ -464,356 +301,147 @@ def safe_path(p: str) -> Path:
 
 
 def run_bash(command: str) -> str:
-    dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
-    if any(d in command for d in dangerous):
-        return "Error: Dangerous command blocked"
+    if any(bad in command for bad in ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]):
+        return "Error: dangerous command blocked"
     try:
-        r = subprocess.run(
-            command,
-            shell=True,
-            cwd=WORKDIR,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        out = (r.stdout + r.stderr).strip()
-        return out[:50000] if out else "(no output)"
+        done = subprocess.run(command, shell=True, cwd=WORKDIR, capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
-        return "Error: Timeout (120s)"
+        return "Error: the command ran for more than 120 seconds."
+    return (done.stdout + done.stderr).strip()[:50_000] or "(no output)"
 
 
 def run_read(path: str, limit: int = None) -> str:
-    try:
-        lines = safe_path(path).read_text().splitlines()
-        if limit and limit < len(lines):
-            lines = lines[:limit] + [f"... ({len(lines) - limit} more)"]
-        return "\n".join(lines)[:50000]
-    except Exception as e:
-        return f"Error: {e}"
+    lines = safe_path(path).read_text().splitlines()
+    if limit and limit < len(lines):
+        lines = lines[:limit] + [f"... ({len(lines) - limit} more lines)"]
+    return "\n".join(lines)[:50_000]
 
 
 def run_write(path: str, content: str) -> str:
-    try:
-        fp = safe_path(path)
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_text(content)
-        return f"Wrote {len(content)} bytes"
-    except Exception as e:
-        return f"Error: {e}"
+    file = safe_path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(content)
+    return f"Wrote {len(content)} bytes to {path}"
 
 
 def run_edit(path: str, old_text: str, new_text: str) -> str:
-    try:
-        fp = safe_path(path)
-        c = fp.read_text()
-        if old_text not in c:
-            return f"Error: Text not found in {path}"
-        fp.write_text(c.replace(old_text, new_text, 1))
-        return f"Edited {path}"
-    except Exception as e:
-        return f"Error: {e}"
+    file = safe_path(path)
+    text = file.read_text()
+    if old_text not in text:
+        return f"Error: text not found in {path}"
+    file.write_text(text.replace(old_text, new_text, 1))
+    return f"Edited {path}"
 
 
 TOOL_HANDLERS = {
-    "bash": lambda **kw: run_bash(kw["command"]),
-    "read_file": lambda **kw: run_read(kw["path"], kw.get("limit")),
-    "write_file": lambda **kw: run_write(kw["path"], kw["content"]),
-    "edit_file": lambda **kw: run_edit(kw["path"], kw["old_text"], kw["new_text"]),
-    "task_create": lambda **kw: TASKS.create(kw["subject"], kw.get("description", "")),
-    "task_list": lambda **kw: TASKS.list_all(),
-    "task_get": lambda **kw: TASKS.get(kw["task_id"]),
-    "task_update": lambda **kw: TASKS.update(kw["task_id"], kw.get("status"), kw.get("owner")),
-    "task_bind_worktree": lambda **kw: TASKS.bind_worktree(kw["task_id"], kw["worktree"], kw.get("owner", "")),
-    "worktree_create": lambda **kw: WORKTREES.create(kw["name"], kw.get("task_id"), kw.get("base_ref", "HEAD")),
-    "worktree_list": lambda **kw: WORKTREES.list_all(),
-    "worktree_status": lambda **kw: WORKTREES.status(kw["name"]),
-    "worktree_run": lambda **kw: WORKTREES.run(kw["name"], kw["command"]),
-    "worktree_keep": lambda **kw: WORKTREES.keep(kw["name"]),
-    "worktree_remove": lambda **kw: WORKTREES.remove(kw["name"], kw.get("force", False), kw.get("complete_task", False)),
-    "worktree_events": lambda **kw: EVENTS.list_recent(kw.get("limit", 20)),
+    "bash": run_bash,
+    "read_file": run_read,
+    "write_file": run_write,
+    "edit_file": run_edit,
+    "task_create": TASKS.create,
+    "task_list": TASKS.list_all,
+    "task_get": TASKS.get,
+    "task_update": TASKS.update,
+    "task_bind_worktree": TASKS.bind_worktree,
+    "worktree_create": WORKTREES.create,
+    "worktree_list": WORKTREES.list_all,
+    "worktree_status": WORKTREES.status,
+    "worktree_run": WORKTREES.run,
+    "worktree_keep": WORKTREES.keep,
+    "worktree_remove": WORKTREES.remove,
+    "worktree_events": EVENTS.list_recent,
 }
 
+
+def optional(spec: dict, *names: str) -> dict:
+    """Let the model leave out some parameters of a tool."""
+    parameters = spec["function"]["parameters"]
+    parameters["required"] = [p for p in parameters["required"] if p not in names]
+    return spec
+
+
+STRING = {"type": "string"}
+INTEGER = {"type": "integer"}
+BOOLEAN = {"type": "boolean"}
+STATUS = {"type": "string", "enum": ["pending", "in_progress", "completed"]}
+
 TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "bash",
-            "description": "Run a shell command in the current workspace (blocking).",
-            "parameters": {
-                "type": "object",
-                "properties": {"command": {"type": "string"}},
-                "required": ["command"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read_file",
-            "description": "Read file contents.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "limit": {"type": "integer"},
-                },
-                "required": ["path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "write_file",
-            "description": "Write content to file.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "content": {"type": "string"},
-                },
-                "required": ["path", "content"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "edit_file",
-            "description": "Replace exact text in file.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "old_text": {"type": "string"},
-                    "new_text": {"type": "string"},
-                },
-                "required": ["path", "old_text", "new_text"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "task_create",
-            "description": "Create a new task on the shared task board.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "subject": {"type": "string"},
-                    "description": {"type": "string"},
-                },
-                "required": ["subject"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "task_list",
-            "description": "List all tasks with status, owner, and worktree binding.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "task_get",
-            "description": "Get task details by ID.",
-            "parameters": {
-                "type": "object",
-                "properties": {"task_id": {"type": "integer"}},
-                "required": ["task_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "task_update",
-            "description": "Update task status or owner.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "integer"},
-                    "status": {
-                        "type": "string",
-                        "enum": ["pending", "in_progress", "completed"],
-                    },
-                    "owner": {"type": "string"},
-                },
-                "required": ["task_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "task_bind_worktree",
-            "description": "Bind a task to a worktree name.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "integer"},
-                    "worktree": {"type": "string"},
-                    "owner": {"type": "string"},
-                },
-                "required": ["task_id", "worktree"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "worktree_create",
-            "description": "Create a git worktree and optionally bind it to a task.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string"},
-                    "task_id": {"type": "integer"},
-                    "base_ref": {"type": "string"},
-                },
-                "required": ["name"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "worktree_list",
-            "description": "List worktrees tracked in .worktrees/index.json.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "worktree_status",
-            "description": "Show git status for one worktree.",
-            "parameters": {
-                "type": "object",
-                "properties": {"name": {"type": "string"}},
-                "required": ["name"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "worktree_run",
-            "description": "Run a shell command in a named worktree directory.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string"},
-                    "command": {"type": "string"},
-                },
-                "required": ["name", "command"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "worktree_remove",
-            "description": "Remove a worktree and optionally mark its bound task completed.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string"},
-                    "force": {"type": "boolean"},
-                    "complete_task": {"type": "boolean"},
-                },
-                "required": ["name"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "worktree_keep",
-            "description": "Mark a worktree as kept in lifecycle state without removing it.",
-            "parameters": {
-                "type": "object",
-                "properties": {"name": {"type": "string"}},
-                "required": ["name"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "worktree_events",
-            "description": "List recent worktree/task lifecycle events from .worktrees/events.jsonl.",
-            "parameters": {
-                "type": "object",
-                "properties": {"limit": {"type": "integer"}},
-            },
-        },
-    },
+    llm.tool("bash", "Run a shell command in the main folder.", command=STRING),
+    optional(llm.tool("read_file", "Read a file.", path=STRING, limit=INTEGER), "limit"),
+    llm.tool("write_file", "Write text to a file.", path=STRING, content=STRING),
+    llm.tool("edit_file", "Replace exact text in a file.", path=STRING, old_text=STRING, new_text=STRING),
+    optional(llm.tool("task_create", "Add a task to the board.", subject=STRING, description=STRING), "description"),
+    llm.tool("task_list", "List tasks with status, owner and worktree."),
+    llm.tool("task_get", "Show one task.", task_id=INTEGER),
+    optional(
+        llm.tool("task_update", "Change the status or owner of a task.", task_id=INTEGER, status=STATUS, owner=STRING),
+        "status", "owner",
+    ),
+    optional(
+        llm.tool("task_bind_worktree", "Link a task to a worktree name.", task_id=INTEGER, worktree=STRING, owner=STRING),
+        "owner",
+    ),
+    optional(
+        llm.tool(
+            "worktree_create", "Make a git worktree on a new branch. Give task_id to link a task.",
+            name=STRING, task_id=INTEGER, base_ref=STRING,
+        ),
+        "task_id", "base_ref",
+    ),
+    llm.tool("worktree_list", "List the worktrees in .worktrees/index.json."),
+    llm.tool("worktree_status", "Show git status inside one worktree.", name=STRING),
+    llm.tool("worktree_run", "Run a shell command inside one worktree.", name=STRING, command=STRING),
+    optional(
+        llm.tool(
+            "worktree_remove", "Remove a worktree. complete_task marks its task completed.",
+            name=STRING, force=BOOLEAN, complete_task=BOOLEAN,
+        ),
+        "force", "complete_task",
+    ),
+    llm.tool("worktree_keep", "Mark a worktree as kept, without removing it.", name=STRING),
+    optional(llm.tool("worktree_events", "List recent task and worktree events.", limit=INTEGER), "limit"),
 ]
 
 
-def agent_loop(messages: list):
+def agent_loop(messages: list) -> str:
     while True:
-        response = completion(model=MODEL, messages=messages, tools=TOOLS)
-        message = response.choices[0].message
-        messages.append(message.model_dump(exclude_unset=True))
-
-        if not message.tool_calls:
-            return
-
-        for tc in message.tool_calls:
-            name = tc.function.name
-            args = json.loads(tc.function.arguments)
-            handler = TOOL_HANDLERS.get(name)
+        reply = llm.chat(messages=messages, tools=TOOLS)
+        messages.append(reply.message)
+        if not reply.tool_calls:
+            return reply.text
+        for call in reply.tool_calls:
             try:
-                output = handler(**args) if handler else f"Unknown tool: {name}"
-            except Exception as e:
-                output = f"Error: {e}"
-            print(f"> {name}: {str(output)[:200]}")
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tc.id,
-                    "name": name,
-                    "content": str(output),
-                }
-            )
+                output = TOOL_HANDLERS[call.name](**call.args)
+            except Exception as error:
+                output = f"Error: {error}"
+            print(f"\033[33m> {call.name}\033[0m {output[:200]}")
+            messages.append(llm.tool_result(call, output))
+
+
+def main() -> None:
+    problem = WORKTREES.git_problem()
+    if problem:
+        sys.exit(problem)
+    history = [{"role": "system", "content": SYSTEM}]
+    if len(sys.argv) > 1:
+        history.append({"role": "user", "content": " ".join(sys.argv[1:])})
+        print(agent_loop(history))
+        return
+    print(f"12 worktree isolation in {REPO_ROOT}. Type q to quit.")
+    while True:
+        try:
+            task = input("\033[36m12 >> \033[0m").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if task.lower() in ("q", "quit", "exit"):
+            break
+        if task:
+            history.append({"role": "user", "content": task})
+            print(agent_loop(history))
 
 
 if __name__ == "__main__":
-    print(f"Repo root for 12: {REPO_ROOT}")
-    if not WORKTREES.git_available:
-        print("Note: Not in a git repo. worktree_* tools will return errors.")
-
-    history = [{"role": "system", "content": SYSTEM_PROMPT}]
-
-    if len(sys.argv) > 1:
-        query = " ".join(sys.argv[1:])
-        print(f"\033[36m12 >> \033[0m{query}")
-        history.append({"role": "user", "content": query})
-        agent_loop(history)
-        last = history[-1]
-        if isinstance(last, dict) and last.get("content"):
-            print(last["content"])
-        elif hasattr(last, "content") and last.content:
-            print(last.content)
-        print()
-    else:
-        while True:
-            try:
-                query = input("\033[36m12 >> \033[0m")
-            except (EOFError, KeyboardInterrupt):
-                break
-            if query.strip().lower() in ("q", "exit", ""):
-                break
-            history.append({"role": "user", "content": query})
-            agent_loop(history)
-            last = history[-1]
-            if isinstance(last, dict) and last.get("content"):
-                print(last["content"])
-            elif hasattr(last, "content") and last.content:
-                print(last.content)
-            print()
+    try:
+        main()
+    except llm.SetupError as error:
+        sys.exit(str(error))

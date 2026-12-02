@@ -1,393 +1,331 @@
-#!/usr/bin/env python3
-"""
-09: Agent Teams — TeammateManager + MessageBus
+"""09: Agent teams. Named teammates run their own loops and talk through file inboxes.
 
-Persistent named agents with file-based JSONL inboxes. Each teammate runs
-its own agent loop in a separate thread. Communication via append-only inboxes.
-
-Builds on 08 by adding multi-agent collaboration. Instead of subagents that
-terminate after one task, teammates persist and communicate.
-
-Usage:
+Run it:
     uv run python 09-agent-teams/agent.py
+    uv run python 09-agent-teams/agent.py "spawn alice to write hello.txt"
 """
 
 import json
-import os
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
-from dotenv import load_dotenv
-from litellm import completion
-
-load_dotenv(override=True)
-os.environ.setdefault("LITELLM_LOG", "ERROR")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import llm  # noqa: E402
 
 WORKDIR = Path.cwd()
-MODEL = os.getenv("MODEL_ID", "anthropic/claude-3-5-sonnet-20241022")
 TEAM_DIR = WORKDIR / ".team"
 INBOX_DIR = TEAM_DIR / "inbox"
+MAX_STEPS = 30
 
-SYSTEM = f"You are a team lead at {WORKDIR}. Spawn teammates and communicate via inboxes."
+SYSTEM = (
+    f"You are a team lead in {WORKDIR}. Spawn teammates for parts of the job "
+    "and talk to them through their inboxes. Be brief."
+)
 
-VALID_MSG_TYPES = {
-    "message",
-    "broadcast",
-    "shutdown_request",
-    "shutdown_response",
-    "plan_approval_response",
-}
+VALID_MSG_TYPES = {"message", "broadcast"}
 
 
-# -- MessageBus: JSONL inbox per teammate --
 class MessageBus:
+    """One JSONL file per agent. Senders append a line. The owner reads and clears it."""
+
     def __init__(self, inbox_dir: Path):
         self.dir = inbox_dir
-        self.dir.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()
 
-    def send(self, sender: str, to: str, content: str,
-             msg_type: str = "message", extra: dict = None) -> str:
+    def send(self, sender: str, to: str, content: str, msg_type: str = "message", extra: dict | None = None) -> str:
         if msg_type not in VALID_MSG_TYPES:
-            return f"Error: Invalid type '{msg_type}'. Valid: {VALID_MSG_TYPES}"
-        msg = {
-            "type": msg_type,
-            "from": sender,
-            "content": content,
-            "timestamp": time.time(),
-        }
-        if extra:
-            msg.update(extra)
-        inbox_path = self.dir / f"{to}.jsonl"
-        with open(inbox_path, "a") as f:
-            f.write(json.dumps(msg) + "\n")
+            return f"Error: unknown type '{msg_type}'. Use one of {sorted(VALID_MSG_TYPES)}."
+        msg = {"type": msg_type, "from": sender, "content": content, "timestamp": time.time(), **(extra or {})}
+        with self.lock:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            with open(self.dir / f"{to}.jsonl", "a") as inbox:
+                inbox.write(json.dumps(msg) + "\n")
         return f"Sent {msg_type} to {to}"
 
     def read_inbox(self, name: str) -> list:
-        inbox_path = self.dir / f"{name}.jsonl"
-        if not inbox_path.exists():
-            return []
-        messages = []
-        for line in inbox_path.read_text().strip().splitlines():
-            if line:
-                messages.append(json.loads(line))
-        inbox_path.write_text("")
-        return messages
+        path = self.dir / f"{name}.jsonl"
+        with self.lock:
+            if not path.exists():
+                return []
+            lines = path.read_text().splitlines()
+            path.write_text("")
+        return [json.loads(line) for line in lines if line.strip()]
+
+    def has_mail(self, name: str) -> bool:
+        path = self.dir / f"{name}.jsonl"
+        return path.exists() and path.stat().st_size > 0
 
     def broadcast(self, sender: str, content: str, teammates: list) -> str:
-        count = 0
-        for name in teammates:
-            if name != sender:
-                self.send(sender, name, content, "broadcast")
-                count += 1
-        return f"Broadcast to {count} teammates"
+        names = [name for name in teammates if name != sender]
+        for name in names:
+            self.send(sender, name, content, "broadcast")
+        return f"Broadcast to {len(names)} teammates"
 
 
 BUS = MessageBus(INBOX_DIR)
 
 
-# -- TeammateManager: persistent named agents with config.json --
+def _safe_path(path: str) -> Path:
+    full = (WORKDIR / path).resolve()
+    if not full.is_relative_to(WORKDIR):
+        raise ValueError(f"Path escapes the work folder: {path}")
+    return full
+
+
+def run_bash(command: str) -> str:
+    if any(bad in command for bad in ("rm -rf /", "sudo", "shutdown", "reboot")):
+        return "Error: dangerous command blocked."
+    try:
+        done = subprocess.run(command, shell=True, cwd=WORKDIR, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return "Error: the command ran for more than 120 seconds."
+    return (done.stdout + done.stderr).strip()[:50_000] or "(no output)"
+
+
+def run_read(path: str, limit: int | None = None) -> str:
+    lines = _safe_path(path).read_text().splitlines()
+    if limit and limit < len(lines):
+        lines = lines[:limit] + [f"... ({len(lines) - limit} more lines)"]
+    return "\n".join(lines)[:50_000]
+
+
+def run_write(path: str, content: str) -> str:
+    file = _safe_path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(content)
+    return f"Wrote {len(content)} bytes to {path}"
+
+
+def run_edit(path: str, old_text: str, new_text: str) -> str:
+    file = _safe_path(path)
+    text = file.read_text()
+    if old_text not in text:
+        return f"Error: text not found in {path}"
+    file.write_text(text.replace(old_text, new_text, 1))
+    return f"Edited {path}"
+
+
+def run_tool(handlers: dict, call: llm.ToolCall) -> str:
+    handler = handlers.get(call.name)
+    if handler is None:
+        return f"Unknown tool: {call.name}"
+    try:
+        return handler(**call.args)
+    except Exception as error:
+        return f"Error: {error}"
+
+
+BASE_TOOLS = [
+    llm.tool("bash", "Run a shell command.", command={"type": "string"}),
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a file. Give limit to read only the first lines.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}},
+                "required": ["path"],
+            },
+        },
+    },
+    llm.tool("write_file", "Write text to a file.", path={"type": "string"}, content={"type": "string"}),
+    llm.tool(
+        "edit_file",
+        "Replace exact text in a file.",
+        path={"type": "string"},
+        old_text={"type": "string"},
+        new_text={"type": "string"},
+    ),
+]
+
+SEND_MESSAGE = {
+    "type": "function",
+    "function": {
+        "name": "send_message",
+        "description": "Send a message to one teammate's inbox. Use 'lead' for the lead.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string"},
+                "content": {"type": "string"},
+                "msg_type": {"type": "string", "enum": sorted(VALID_MSG_TYPES)},
+            },
+            "required": ["to", "content"],
+        },
+    },
+}
+
+TEAMMATE_TOOLS = BASE_TOOLS + [SEND_MESSAGE, llm.tool("read_inbox", "Read and clear your inbox.")]
+
+
 class TeammateManager:
+    """Keeps the team list in config.json and runs each teammate in its own thread."""
+
     def __init__(self, team_dir: Path):
         self.dir = team_dir
-        self.dir.mkdir(exist_ok=True)
-        self.config_path = self.dir / "config.json"
+        self.config_path = team_dir / "config.json"
+        self.lock = threading.Lock()
+        self.threads: dict[str, threading.Thread] = {}
         self.config = self._load_config()
-        self.threads = {}
 
     def _load_config(self) -> dict:
-        if self.config_path.exists():
-            return json.loads(self.config_path.read_text())
-        return {"team_name": "default", "members": []}
+        if not self.config_path.exists():
+            return {"team_name": "default", "members": []}
+        config = json.loads(self.config_path.read_text())
+        for member in config["members"]:
+            if member["status"] == "working":
+                member["status"] = "idle"
+        return config
 
-    def _save_config(self):
+    def _save_config(self) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
         self.config_path.write_text(json.dumps(self.config, indent=2))
 
-    def _find_member(self, name: str) -> dict:
-        for m in self.config["members"]:
-            if m["name"] == name:
-                return m
-        return None
+    def _find_member(self, name: str) -> dict | None:
+        return next((m for m in self.config["members"] if m["name"] == name), None)
+
+    def _set_status(self, name: str, status: str) -> None:
+        with self.lock:
+            self._find_member(name)["status"] = status
+            self._save_config()
 
     def spawn(self, name: str, role: str, prompt: str) -> str:
-        member = self._find_member(name)
-        if member:
-            if member["status"] not in ("idle", "shutdown"):
-                return f"Error: '{name}' is currently {member['status']}"
-            member["status"] = "working"
-            member["role"] = role
-        else:
-            member = {"name": name, "role": role, "status": "working"}
-            self.config["members"].append(member)
-        self._save_config()
-        thread = threading.Thread(
-            target=self._teammate_loop,
-            args=(name, role, prompt),
-            daemon=True,
-        )
+        with self.lock:
+            member = self._find_member(name)
+            if member and member["status"] == "working":
+                return f"Error: '{name}' is still working."
+            if member is None:
+                member = {"name": name}
+                self.config["members"].append(member)
+            member.update(role=role, status="working")
+            self._save_config()
+        thread = threading.Thread(target=self._teammate_loop, args=(name, role, prompt), daemon=True)
         self.threads[name] = thread
         thread.start()
         return f"Spawned '{name}' (role: {role})"
 
-    def _teammate_loop(self, name: str, role: str, prompt: str):
-        sys_prompt = (
-            f"You are '{name}', role: {role}, at {WORKDIR}. "
-            f"Use send_message to communicate. Complete your task."
-        )
-        messages = [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": prompt},
-        ]
-        tools = self._teammate_tools()
-        for _ in range(50):
-            inbox = BUS.read_inbox(name)
-            for msg in inbox:
-                messages.append({"role": "user", "content": json.dumps(msg)})
-            try:
-                response = completion(
-                    model=MODEL,
-                    messages=messages,
-                    tools=tools,
-                )
-            except Exception:
-                break
-            message = response.choices[0].message
-            messages.append(message.model_dump(exclude_unset=True))
-            if not message.tool_calls:
-                break
-            for tc in message.tool_calls:
-                args = json.loads(tc.function.arguments)
-                output = self._exec(name, tc.function.name, args)
-                print(f"  [{name}] {tc.function.name}: {str(output)[:120]}")
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": tc.id,
-                    "name": tc.function.name,
-                    "content": str(output),
-                })
-        member = self._find_member(name)
-        if member and member["status"] != "shutdown":
-            member["status"] = "idle"
-            self._save_config()
+    def _teammate_loop(self, name: str, role: str, prompt: str) -> None:
+        system = f"You are '{name}', role: {role}, in {WORKDIR}. Do your task. Use send_message to tell 'lead' when you are done."
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+        handlers = self._handlers_for(name)
+        try:
+            for _ in range(MAX_STEPS):
+                for msg in BUS.read_inbox(name):
+                    messages.append({"role": "user", "content": json.dumps(msg)})
+                reply = llm.chat(messages=messages, tools=TEAMMATE_TOOLS)
+                messages.append(reply.message)
+                if not reply.tool_calls:
+                    break
+                for call in reply.tool_calls:
+                    output = run_tool(handlers, call)
+                    print(f"  [{name}] {call.name}: {output[:120]}")
+                    messages.append(llm.tool_result(call, output))
+        except Exception as error:
+            print(f"  [{name}] stopped: {error}")
+        self._set_status(name, "idle")
 
-    def _exec(self, sender: str, tool_name: str, args: dict) -> str:
-        if tool_name == "bash":
-            return _run_bash(args["command"])
-        if tool_name == "read_file":
-            return _run_read(args["path"])
-        if tool_name == "write_file":
-            return _run_write(args["path"], args["content"])
-        if tool_name == "edit_file":
-            return _run_edit(args["path"], args["old_text"], args["new_text"])
-        if tool_name == "send_message":
-            return BUS.send(sender, args["to"], args["content"], args.get("msg_type", "message"))
-        if tool_name == "read_inbox":
-            return json.dumps(BUS.read_inbox(sender), indent=2)
-        return f"Unknown tool: {tool_name}"
-
-    def _teammate_tools(self) -> list:
-        return [
-            {"type": "function", "function": {
-                "name": "bash", "description": "Run a shell command.",
-                "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
-            {"type": "function", "function": {
-                "name": "read_file", "description": "Read file contents.",
-                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
-            {"type": "function", "function": {
-                "name": "write_file", "description": "Write content to file.",
-                "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
-            {"type": "function", "function": {
-                "name": "edit_file", "description": "Replace exact text in file.",
-                "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}}},
-            {"type": "function", "function": {
-                "name": "send_message", "description": "Send message to a teammate.",
-                "parameters": {"type": "object", "properties": {"to": {"type": "string"}, "content": {"type": "string"}, "msg_type": {"type": "string", "enum": list(VALID_MSG_TYPES)}}, "required": ["to", "content"]}}},
-            {"type": "function", "function": {
-                "name": "read_inbox", "description": "Read and drain your inbox.",
-                "parameters": {"type": "object", "properties": {}}}},
-        ]
+    def _handlers_for(self, name: str) -> dict:
+        return {
+            "bash": run_bash,
+            "read_file": run_read,
+            "write_file": run_write,
+            "edit_file": run_edit,
+            "send_message": lambda to, content, msg_type="message": BUS.send(name, to, content, msg_type),
+            "read_inbox": lambda: json.dumps(BUS.read_inbox(name), indent=2),
+        }
 
     def list_all(self) -> str:
         if not self.config["members"]:
             return "No teammates."
         lines = [f"Team: {self.config['team_name']}"]
-        for m in self.config["members"]:
-            lines.append(f"  {m['name']} ({m['role']}): {m['status']}")
+        lines += [f"  {m['name']} ({m['role']}): {m['status']}" for m in self.config["members"]]
         return "\n".join(lines)
 
     def member_names(self) -> list:
         return [m["name"] for m in self.config["members"]]
 
+    def busy(self) -> bool:
+        return any(thread.is_alive() for thread in self.threads.values())
+
 
 TEAM = TeammateManager(TEAM_DIR)
 
-
-# -- Base tool implementations --
-def _safe_path(p: str) -> Path:
-    path = (WORKDIR / p).resolve()
-    if not path.is_relative_to(WORKDIR):
-        raise ValueError(f"Path escapes workspace: {p}")
-    return path
-
-
-def _run_bash(command: str) -> str:
-    dangerous = ["rm -rf /", "sudo", "shutdown", "reboot"]
-    if any(d in command for d in dangerous):
-        return "Error: Dangerous command blocked"
-    try:
-        r = subprocess.run(
-            command, shell=True, cwd=WORKDIR,
-            capture_output=True, text=True, timeout=120,
-        )
-        out = (r.stdout + r.stderr).strip()
-        return out[:50000] if out else "(no output)"
-    except subprocess.TimeoutExpired:
-        return "Error: Timeout (120s)"
-
-
-def _run_read(path: str, limit: int = None) -> str:
-    try:
-        lines = _safe_path(path).read_text().splitlines()
-        if limit and limit < len(lines):
-            lines = lines[:limit] + [f"... ({len(lines) - limit} more)"]
-        return "\n".join(lines)[:50000]
-    except Exception as e:
-        return f"Error: {e}"
-
-
-def _run_write(path: str, content: str) -> str:
-    try:
-        fp = _safe_path(path)
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_text(content)
-        return f"Wrote {len(content)} bytes"
-    except Exception as e:
-        return f"Error: {e}"
-
-
-def _run_edit(path: str, old_text: str, new_text: str) -> str:
-    try:
-        fp = _safe_path(path)
-        c = fp.read_text()
-        if old_text not in c:
-            return f"Error: Text not found in {path}"
-        fp.write_text(c.replace(old_text, new_text, 1))
-        return f"Edited {path}"
-    except Exception as e:
-        return f"Error: {e}"
-
-
-# -- Lead tool dispatch (9 tools) --
 TOOL_HANDLERS = {
-    "bash":            lambda **kw: _run_bash(kw["command"]),
-    "read_file":       lambda **kw: _run_read(kw["path"], kw.get("limit")),
-    "write_file":      lambda **kw: _run_write(kw["path"], kw["content"]),
-    "edit_file":       lambda **kw: _run_edit(kw["path"], kw["old_text"], kw["new_text"]),
-    "spawn_teammate":  lambda **kw: TEAM.spawn(kw["name"], kw["role"], kw["prompt"]),
-    "list_teammates":  lambda **kw: TEAM.list_all(),
-    "send_message":    lambda **kw: BUS.send("lead", kw["to"], kw["content"], kw.get("msg_type", "message")),
-    "read_inbox":      lambda **kw: json.dumps(BUS.read_inbox("lead"), indent=2),
-    "broadcast":       lambda **kw: BUS.broadcast("lead", kw["content"], TEAM.member_names()),
+    "bash": run_bash,
+    "read_file": run_read,
+    "write_file": run_write,
+    "edit_file": run_edit,
+    "spawn_teammate": TEAM.spawn,
+    "list_teammates": TEAM.list_all,
+    "send_message": lambda to, content, msg_type="message": BUS.send("lead", to, content, msg_type),
+    "read_inbox": lambda: json.dumps(BUS.read_inbox("lead"), indent=2),
+    "broadcast": lambda content: BUS.broadcast("lead", content, TEAM.member_names()),
 }
 
-TOOLS = [
-    {"type": "function", "function": {
-        "name": "bash", "description": "Run a shell command.",
-        "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
-    {"type": "function", "function": {
-        "name": "read_file", "description": "Read file contents.",
-        "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]}}},
-    {"type": "function", "function": {
-        "name": "write_file", "description": "Write content to file.",
-        "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
-    {"type": "function", "function": {
-        "name": "edit_file", "description": "Replace exact text in file.",
-        "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}}},
-    {"type": "function", "function": {
-        "name": "spawn_teammate", "description": "Spawn a persistent teammate that runs in its own thread.",
-        "parameters": {"type": "object", "properties": {"name": {"type": "string"}, "role": {"type": "string"}, "prompt": {"type": "string"}}, "required": ["name", "role", "prompt"]}}},
-    {"type": "function", "function": {
-        "name": "list_teammates", "description": "List all teammates with name, role, status.",
-        "parameters": {"type": "object", "properties": {}}}},
-    {"type": "function", "function": {
-        "name": "send_message", "description": "Send a message to a teammate's inbox.",
-        "parameters": {"type": "object", "properties": {"to": {"type": "string"}, "content": {"type": "string"}, "msg_type": {"type": "string", "enum": list(VALID_MSG_TYPES)}}, "required": ["to", "content"]}}},
-    {"type": "function", "function": {
-        "name": "read_inbox", "description": "Read and drain the lead's inbox.",
-        "parameters": {"type": "object", "properties": {}}}},
-    {"type": "function", "function": {
-        "name": "broadcast", "description": "Send a message to all teammates.",
-        "parameters": {"type": "object", "properties": {"content": {"type": "string"}}, "required": ["content"]}}},
+TOOLS = BASE_TOOLS + [
+    llm.tool(
+        "spawn_teammate",
+        "Start a named teammate that works in its own thread.",
+        name={"type": "string"},
+        role={"type": "string"},
+        prompt={"type": "string"},
+    ),
+    llm.tool("list_teammates", "List every teammate with role and status."),
+    SEND_MESSAGE,
+    llm.tool("read_inbox", "Read and clear the lead's inbox."),
+    llm.tool("broadcast", "Send one message to every teammate.", content={"type": "string"}),
 ]
 
 
-def agent_loop(messages: list):
+def agent_loop(messages: list) -> str:
     while True:
         inbox = BUS.read_inbox("lead")
         if inbox:
-            messages.append({
-                "role": "user",
-                "content": f"<inbox>{json.dumps(inbox, indent=2)}</inbox>",
-            })
-            messages.append({
-                "role": "assistant",
-                "content": "Noted inbox messages.",
-            })
-        response = completion(
-            model=MODEL,
-            messages=[{"role": "system", "content": SYSTEM}] + messages,
-            tools=TOOLS,
-        )
-        message = response.choices[0].message
-        messages.append(message.model_dump(exclude_unset=True))
-        if not message.tool_calls:
-            return
-        for tc in message.tool_calls:
-            args = json.loads(tc.function.arguments)
-            handler = TOOL_HANDLERS.get(tc.function.name)
-            try:
-                output = handler(**args) if handler else f"Unknown tool: {tc.function.name}"
-            except Exception as e:
-                output = f"Error: {e}"
-            print(f"> {tc.function.name}: {str(output)[:200]}")
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tc.id,
-                "name": tc.function.name,
-                "content": str(output),
-            })
+            messages.append({"role": "user", "content": f"<inbox>{json.dumps(inbox, indent=2)}</inbox>"})
+        reply = llm.chat(messages=messages, tools=TOOLS)
+        messages.append(reply.message)
+        if not reply.tool_calls:
+            return reply.text
+        for call in reply.tool_calls:
+            output = run_tool(TOOL_HANDLERS, call)
+            print(f"\033[33m> {call.name}: {output[:200]}\033[0m")
+            messages.append(llm.tool_result(call, output))
+
+
+def main() -> None:
+    history = [{"role": "system", "content": SYSTEM}]
+    if len(sys.argv) > 1:
+        history.append({"role": "user", "content": " ".join(sys.argv[1:])})
+        print(agent_loop(history))
+        while TEAM.busy() or BUS.has_mail("lead"):
+            if BUS.has_mail("lead"):
+                print(agent_loop(history))
+            time.sleep(0.5)
+        print(TEAM.list_all())
+        return
+    print(f"09 agent teams in {WORKDIR}. Type /team, /inbox, or q to quit.")
+    while True:
+        try:
+            task = input("\033[36m09 >> \033[0m").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if task.lower() in ("q", "quit", "exit"):
+            break
+        if task == "/team":
+            print(TEAM.list_all())
+        elif task == "/inbox":
+            print(json.dumps(BUS.read_inbox("lead"), indent=2))
+        elif task:
+            history.append({"role": "user", "content": task})
+            print(agent_loop(history))
 
 
 if __name__ == "__main__":
-    history = []
-
-    if len(sys.argv) > 1:
-        query = " ".join(sys.argv[1:])
-        history.append({"role": "user", "content": query})
-        agent_loop(history)
-        last = history[-1]
-        if isinstance(last, dict) and last.get("content"):
-            print(last["content"])
-        sys.exit(0)
-
-    while True:
-        try:
-            query = input("\033[36m09 >> \033[0m")
-        except (EOFError, KeyboardInterrupt):
-            break
-        if query.strip().lower() in ("q", "exit", ""):
-            break
-        if query.strip() == "/team":
-            print(TEAM.list_all())
-            continue
-        if query.strip() == "/inbox":
-            print(json.dumps(BUS.read_inbox("lead"), indent=2))
-            continue
-        history.append({"role": "user", "content": query})
-        agent_loop(history)
-        last = history[-1]
-        if isinstance(last, dict) and last.get("content"):
-            print(last["content"])
-        print()
+    try:
+        main()
+    except llm.SetupError as error:
+        sys.exit(str(error))

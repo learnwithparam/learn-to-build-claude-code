@@ -1,53 +1,42 @@
-# 10 Exercises — Team Protocols
+# 10 exercises: team protocols
 
-## Exercise 1: Test the Shutdown Protocol
+## Exercise 1: shut a teammate down
+Goal: see a teammate stop when asked.
 
-**Goal**: See graceful shutdown in action.
+1. Run `make 10-team-protocols`.
+2. Ask the lead to spawn alice as a coder with a slow task, such as writing five files.
+3. While she works, ask the lead to shut her down.
+4. Type `/team` to watch her status go from `working` to `shutdown`.
+5. Ask the lead to check the request with `shutdown_response`.
 
-1. Run the agent: `make 10-team-protocols`
-2. Spawn a teammate: ask the lead to spawn "alice" as a coder
-3. While alice is working, request shutdown: ask the lead to shut down alice
-4. Use `/team` to watch alice's status change from "working" to "shutdown"
-5. Check that the shutdown_request tracker shows the correct status
+Check: alice said yes and stopped on her own. The tracker shows `approved`.
 
-**Checkpoint**: Alice gracefully shuts down after approving the request, not abruptly killed.
+## Exercise 2: approve a plan
+Goal: see a teammate wait for a yes.
 
----
+1. Spawn a teammate and tell it to send a plan before it writes any code.
+2. Watch for the `plan_approval_request` in the lead's inbox. Note its `request_id`.
+3. Ask the lead to approve or reject the plan.
+4. Watch what the teammate does next.
 
-## Exercise 2: Test Plan Approval
+Check: the teammate did no work until the answer came. A rejected plan made it change course.
 
-**Goal**: See the plan approval flow.
+## Exercise 3: count rejections
+Goal: stop a plan from being rejected forever.
 
-1. Spawn a teammate with instructions to submit a plan before coding
-2. The teammate should call `plan_approval` with its proposed plan
-3. The lead's inbox should receive the plan for review
-4. Approve or reject the plan and observe the teammate's response
+1. Add a `rejections` count for each teammate.
+2. Add one each time `handle_plan_review` rejects a plan from that teammate.
+3. On the third rejection, approve the next plan from that teammate and add a warning to the feedback.
+4. Tell the teammate in its `system` text to change its plan when it is rejected.
 
-**Checkpoint**: Teammates can submit plans and wait for approval before proceeding.
+Check: a plan that is rejected twice still gets through on the third try, with a warning.
 
----
+## Exercise 4: build a vote
+Goal: make a new protocol from the same pattern.
 
-## Exercise 3: Add a Rejection Counter
+1. Add two new message types, `vote_request` and `vote_response`.
+2. Give the lead a tool that sends a `vote_request` with a new id to every teammate.
+3. Give teammates a tool that answers with the same id and yes or no.
+4. Keep the votes in a `vote_requests` tracker. When everyone has voted, tell the lead the result.
 
-**Goal**: Track how often plans get rejected.
-
-1. Add a `rejection_count` field to the plan tracker
-2. If a plan is rejected 3 times, auto-approve the next attempt with a warning
-3. Modify the teammate's prompt to revise rejected plans
-4. Test with a plan that gets rejected, revised, and eventually approved
-
-**Checkpoint**: The system handles repeated rejections gracefully without deadlocking.
-
----
-
-## Exercise 4: Implement a Voting Protocol
-
-**Goal**: Build a new protocol using the request_id pattern.
-
-1. Create a `vote_request` message type
-2. The lead broadcasts a proposal to all teammates
-3. Each teammate responds with `vote_response {approve: true/false}`
-4. The lead tallies votes and announces the result
-5. Use the same tracker pattern as shutdown/plan approval
-
-**Checkpoint**: You can create new coordination protocols by following the request_id correlation pattern.
+Check: you built a new protocol with an id, a tracker and matched answers, the same as shutdown and plan approval.

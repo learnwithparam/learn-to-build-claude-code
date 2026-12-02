@@ -1,91 +1,108 @@
-# 09 Guide: Agent Teams
+# 09 guide: agent teams
 
-## The Shift: From Subagents to Teammates
+## From helpers to teammates
+In module 05, a subagent got one task, did it, and gave back a short answer. Then it was gone. You could not send it a second note, and it could not talk to anyone else.
 
-Module 05 introduced subagents — isolated agents that execute a task and return. But subagents are ephemeral: they're created, they work, they die.
-
+```text
+Subagent (05):  start -> work -> answer -> gone
+Teammate (09):  spawn -> work -> idle -> spawn again -> work -> idle
 ```
-Subagent (module 05):  spawn → execute → return summary → destroyed
-Teammate (module 09):  spawn → work → idle → work → ... → shutdown
-```
 
-Teammates persist. They have names, roles, and can communicate with each other.
+A teammate has a name and a role. It runs its own loop in its own thread. The lead can send it notes while it works. It can send notes back.
 
-## The MessageBus
-
-Communication happens through JSONL (JSON Lines) files:
+## The inbox
+Each agent has one file in `.team/inbox/`, such as `alice.jsonl`. Each line in the file is one message, written as JSON. This is what `.jsonl` means.
 
 ```python
-class MessageBus:
-    def send(self, sender, to, content, msg_type="message"):
-        msg = {"type": msg_type, "from": sender, "content": content, "timestamp": time.time()}
-        with open(f"{to}.jsonl", "a") as f:  # append-only
-            f.write(json.dumps(msg) + "\n")
+def send(self, sender, to, content, msg_type="message", extra=None):
+    msg = {"type": msg_type, "from": sender, "content": content, "timestamp": time.time(), **(extra or {})}
+    with self.lock:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with open(self.dir / f"{to}.jsonl", "a") as inbox:
+            inbox.write(json.dumps(msg) + "\n")
 
-    def read_inbox(self, name):
-        messages = [json.loads(line) for line in read_all_lines(f"{name}.jsonl")]
-        clear_file(f"{name}.jsonl")  # drain after reading
-        return messages
+def read_inbox(self, name):
+    path = self.dir / f"{name}.jsonl"
+    with self.lock:
+        if not path.exists():
+            return []
+        lines = path.read_text().splitlines()
+        path.write_text("")
+    return [json.loads(line) for line in lines if line.strip()]
 ```
 
-Key design: **append/drain**. Writers append, readers drain (read + clear). This avoids complex locking.
+Senders add a line to the end. The owner reads all the lines and clears the file. So each message is read once.
 
-## The TeammateManager
+There is one catch. Many threads touch the same files. Say alice adds a line after the lead reads the file but before it clears it. That line would be lost.
 
-Manages the lifecycle of persistent teammates:
+The `lock` stops this. Only one thread can be inside a `with self.lock:` block at a time.
+
+`broadcast` sends one message to every teammate but the sender.
+
+## The team list
+`TeammateManager` keeps the team in `.team/config.json`. Each member has a name, a role and a status.
+
+| Status | Meaning |
+| --- | --- |
+| `working` | Its loop is running in a thread |
+| `idle` | Its loop has ended. The lead can spawn it again with a new task |
+
+`spawn` adds the member, sets it to `working`, and starts a thread. It refuses a name that is still working.
+
+When the program starts, it reads the old list from the file. Any member still marked `working` is set to `idle`. Its thread died with the last run, so it can not be working now.
+
+## The teammate loop
+Here is the loop each teammate runs. It is the loop from module 01 with two changes.
 
 ```python
-class TeammateManager:
-    def spawn(self, name, role, prompt):
-        # 1. Register in config.json
-        # 2. Start daemon thread with teammate's agent loop
-        # 3. Teammate runs up to 50 iterations
-        # 4. When done, status → "idle"
+for _ in range(MAX_STEPS):
+    for msg in BUS.read_inbox(name):
+        messages.append({"role": "user", "content": json.dumps(msg)})
+    reply = llm.chat(messages=messages, tools=TEAMMATE_TOOLS)
+    messages.append(reply.message)
+    if not reply.tool_calls:
+        break
+    for call in reply.tool_calls:
+        output = run_tool(handlers, call)
+        messages.append(llm.tool_result(call, output))
 ```
 
-Each teammate gets:
-- Its own system prompt (based on role)
-- Its own message history (context isolation)
-- Access to base tools + messaging tools
-- A JSONL inbox for receiving messages
+1. Before each model call, it reads its inbox. New notes go into its chat as user messages.
+2. It runs at most `MAX_STEPS` times. A teammate runs with no person watching. A model that keeps asking for tools would loop forever and spend money. The limit is the brake.
 
-## Typical Team Flow
+When the loop ends, the status goes back to `idle`. If the model call fails, the thread prints why and goes idle too.
 
+## The lead
+The lead runs the normal loop with nine tools. Four of them are the file and shell tools from module 03. The other five are for the team.
+
+| Tool | What it does |
+| --- | --- |
+| `spawn_teammate` | Start a teammate with a name, a role and a task |
+| `list_teammates` | Show the team list |
+| `send_message` | Add a message to one inbox |
+| `read_inbox` | Read and clear the lead's inbox |
+| `broadcast` | Send one message to the whole team |
+
+Before each model call, the lead also checks its own inbox. Any news goes into its chat inside an `<inbox>` tag.
+
+## A typical run
+
+```text
+You: build a small web page and test it
+
+Lead:  spawn_teammate("alice", "coder", "write index.html")
+Lead:  spawn_teammate("bob", "tester", "wait for alice, then check index.html")
+alice: writes index.html, sends "done" to bob and to lead
+bob:   reads his inbox, checks the page, sends "looks good" to lead
+Lead:  reads its inbox and tells you the result
 ```
-User: "Build a REST API with tests"
 
-Lead Agent:
-  1. spawn_teammate("alice", "backend", "Build the REST API endpoints")
-  2. spawn_teammate("bob", "tester", "Write tests for the REST API")
-  3. send_message("bob", "Wait for alice to finish the API first")
+## Why files?
+| Choice | Trouble |
+| --- | --- |
+| Shared Python objects | Hard to see, and easy to get wrong across threads |
+| A database | One more thing to install |
+| Network sockets | A lot of setup |
+| Inbox files | Easy to read with `cat .team/inbox/alice.jsonl` |
 
-  alice: [works on API] → sends "API done" to lead
-  bob:   [reads inbox] → [writes tests] → sends "Tests done" to lead
-
-  Lead reads inbox: both done → summarizes to user
-```
-
-## Why JSONL?
-
-| Alternative | Problem |
-|------------|---------|
-| Shared memory | Thread safety nightmare |
-| Database | Heavy dependency |
-| Sockets | Complex setup |
-| JSONL files | Simple, append-only, observable |
-
-You can inspect any inbox: `cat .team/inbox/alice.jsonl`
-
-## The Bigger Picture
-
-Claude Code's agent teams work similarly:
-- Named agents with specific roles
-- Message passing for coordination
-- File-based state for observability
-- The lead orchestrates, teammates execute
-
----
-
-**Teams turn a single agent into an organization.**
-
-[← Background Tasks Guide](../08-background-tasks/GUIDE.md) | [Back to README](./README.md) | [Next: Team Protocols →](../10-team-protocols/GUIDE.md)
+[Back to README](./README.md) | [Next guide: team protocols](../10-team-protocols/GUIDE.md)

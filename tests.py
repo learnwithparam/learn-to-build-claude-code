@@ -1,1030 +1,859 @@
-#!/usr/bin/env python3
-"""
-tests.py — Automated tests for the Claude Code workshop.
-
-Verifies that all 12 modules are properly structured and functional:
-  1. Required files exist in each module folder
-  2. Python files have valid syntax (compile check)
-  3. Key classes/functions are importable
-  4. README/GUIDE/EXERCISES files are non-empty and have expected sections
-  5. Makefile has all required targets
-  6. Skills directory is properly structured
-  7. Tool counts match expected values
-  8. Unit tests for pure logic in modules 06-12 (no API key needed)
-  9. E2E tests for all 12 modules (requires API key)
+"""Offline tests. No key and no model call: a fake llm.chat plays the model.
 
 Run: make test
-  or: uv run python tests.py
 """
 
-import ast
+import builtins
+import contextlib
+import importlib.util
+import io
 import json
 import os
+import py_compile
 import re
 import subprocess
 import sys
 import tempfile
-import shutil
+import threading
+import time
+import traceback
 from pathlib import Path
 
-from dotenv import load_dotenv
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+import llm  # noqa: E402
 
-load_dotenv(override=True)
-
-WORKSHOP_DIR = Path(__file__).parent
-PASS = "\033[32m✓\033[0m"
-FAIL = "\033[31m✗\033[0m"
-
-results = {"passed": 0, "failed": 0, "errors": []}
+MODULES = sorted(p.parent.name for p in ROOT.glob("[0-9][0-9]-*/agent.py"))
+failures: list[str] = []
 
 
-def check(description: str, condition: bool, detail: str = ""):
-    """Record a test result."""
-    if condition:
-        results["passed"] += 1
-        print(f"  {PASS} {description}")
-    else:
-        results["failed"] += 1
-        msg = f"{description}: {detail}" if detail else description
-        results["errors"].append(msg)
-        print(f"  {FAIL} {description}" + (f" — {detail}" if detail else ""))
+def check(label: str, condition: bool, detail: str = "") -> None:
+    print(f"  {'ok  ' if condition else 'FAIL'} {label}")
+    if not condition:
+        failures.append(f"{label} {detail}".strip())
 
 
-def test_level_structure():
-    """Test that all 12 module folders have the required files."""
-    print("\n📁 Level Structure")
-
-    levels = [
-        ("01-agent-loop", ["agent.py", "README.md", "GUIDE.md", "EXERCISES.md"]),
-        ("02-bash-agent", ["agent.py", "README.md", "GUIDE.md", "EXERCISES.md"]),
-        ("03-tool-design", ["agent.py", "README.md", "GUIDE.md", "EXERCISES.md"]),
-        ("04-structured-planning", ["agent.py", "README.md", "GUIDE.md", "EXERCISES.md"]),
-        ("05-subagents-and-skills", ["agent.py", "subagent.py", "README.md", "GUIDE.md", "EXERCISES.md"]),
-        ("06-context-compaction", ["agent.py", "README.md", "GUIDE.md", "EXERCISES.md"]),
-        ("07-task-system", ["agent.py", "README.md", "GUIDE.md", "EXERCISES.md"]),
-        ("08-background-tasks", ["agent.py", "README.md", "GUIDE.md", "EXERCISES.md"]),
-        ("09-agent-teams", ["agent.py", "README.md", "GUIDE.md", "EXERCISES.md"]),
-        ("10-team-protocols", ["agent.py", "README.md", "GUIDE.md", "EXERCISES.md"]),
-        ("11-autonomous-agents", ["agent.py", "README.md", "GUIDE.md", "EXERCISES.md"]),
-        ("12-worktree-isolation", ["agent.py", "README.md", "GUIDE.md", "EXERCISES.md"]),
-    ]
-
-    for folder, required_files in levels:
-        folder_path = WORKSHOP_DIR / folder
-        check(f"{folder}/ exists", folder_path.is_dir(), "folder missing")
-        if folder_path.is_dir():
-            for fname in required_files:
-                fpath = folder_path / fname
-                check(f"  {folder}/{fname} exists", fpath.is_file(), "file missing")
-                if fpath.is_file():
-                    size = fpath.stat().st_size
-                    check(f"  {folder}/{fname} is non-empty ({size} bytes)", size > 0, "file is empty")
+def reply(text: str = "", calls: list[tuple[str, dict]] = ()) -> llm.Reply:
+    """What the model would send back: some text, and maybe some tool calls."""
+    tool_calls = [llm.ToolCall(f"call_{i}", name, args) for i, (name, args) in enumerate(calls)]
+    message = {"role": "assistant", "content": text}
+    if tool_calls:
+        message["tool_calls"] = [
+            {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": json.dumps(c.args)}}
+            for c in tool_calls
+        ]
+    return llm.Reply(text, tool_calls, message)
 
 
-def test_python_syntax():
-    """Test that all Python files have valid syntax."""
-    print("\n🐍 Python Syntax")
+class FakeModel:
+    """Answers each llm.chat call from a list. A callable in the list gets the request."""
 
-    py_files = [
-        "01-agent-loop/agent.py",
-        "02-bash-agent/agent.py",
-        "03-tool-design/agent.py",
-        "04-structured-planning/agent.py",
-        "05-subagents-and-skills/agent.py",
-        "05-subagents-and-skills/subagent.py",
-        "06-context-compaction/agent.py",
-        "07-task-system/agent.py",
-        "08-background-tasks/agent.py",
-        "09-agent-teams/agent.py",
-        "10-team-protocols/agent.py",
-        "11-autonomous-agents/agent.py",
-        "12-worktree-isolation/agent.py",
-    ]
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.requests: list[dict] = []
+        self.lock = threading.Lock()
 
-    for py_file in py_files:
-        path = WORKSHOP_DIR / py_file
-        if not path.is_file():
-            check(f"{py_file} syntax", False, "file not found")
-            continue
+    def __call__(self, prompt=None, **request):
+        with self.lock:
+            request["prompt"] = prompt
+            request["messages"] = [dict(m) for m in request.get("messages") or []]
+            self.requests.append(request)
+            answer = self.replies.pop(0) if self.replies else reply("Done.")
+        return answer(request) if callable(answer) else answer
 
+
+@contextlib.contextmanager
+def fake_model(*replies):
+    real = llm.chat
+    model = FakeModel(replies)
+    llm.chat = model
+    try:
+        yield model
+    finally:
+        llm.chat = real
+
+
+def load(folder: str, name: str = "agent"):
+    """Import one module file. Call it inside the test, so the module sees the temp folder."""
+    path = ROOT / folder / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"m{folder[:2]}_{name}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_every_file_compiles():
+    files = [p for p in ROOT.rglob("*.py") if ".venv" not in p.parts]
+    for path in files:
         try:
-            source = path.read_text()
-            ast.parse(source)
-            check(f"{py_file} syntax valid", True)
-        except SyntaxError as e:
-            check(f"{py_file} syntax valid", False, f"line {e.lineno}: {e.msg}")
+            py_compile.compile(str(path), doraise=True)
+            ok = True
+        except py_compile.PyCompileError:
+            ok = False
+        check(f"{path.relative_to(ROOT)} compiles", ok)
 
 
-def test_key_patterns():
-    """Test that key code patterns exist in each level's agent."""
-    print("\n🔍 Key Code Patterns")
+def test_every_module_imports():
+    for folder in MODULES:
+        load(folder)
+        check(f"{folder} imports without a key", True)
 
-    checks = [
-        ("01-agent-loop/agent.py", [
-            ("agent loop", r"while True"),
-            ("bash tool", r"\"bash\""),
-        ]),
-        ("02-bash-agent/agent.py", [
-            ("agent loop", r"while True"),
-            ("bash tool", r"\"bash\""),
-            ("subagent mode", r"sys\.argv"),
-            ("timeout handling", r"timeout"),
-        ]),
-        ("03-tool-design/agent.py", [
-            ("agent loop", r"def agent_loop"),
-            ("bash tool", r"\"bash\""),
-            ("read_file tool", r"\"read_file\""),
-            ("write_file tool", r"\"write_file\""),
-            ("edit_file tool", r"\"edit_file\""),
-            ("safe_path security", r"def safe_path"),
-        ]),
-        ("04-structured-planning/agent.py", [
-            ("TodoManager class", r"class TodoManager"),
-            ("TodoWrite tool", r"\"TodoWrite\""),
-            ("nag reminder", r"NAG_REMINDER"),
-            ("max 20 constraint", r"20"),
-            ("one in_progress constraint", r"in_progress"),
-        ]),
-        ("05-subagents-and-skills/agent.py", [
-            ("SkillLoader class", r"class SkillLoader"),
-            ("Skill tool", r"\"Skill\""),
-            ("Task tool", r"\"Task\""),
-            ("AGENT_TYPES registry", r"AGENT_TYPES"),
-            ("skill-loaded tags", r"skill-loaded"),
-        ]),
-        ("05-subagents-and-skills/subagent.py", [
-            ("Task tool", r"\"Task\""),
-            ("AGENT_TYPES registry", r"AGENT_TYPES"),
-            ("run_task function", r"def run_task"),
-            ("context isolation", r"sub_messages"),
-        ]),
-        ("06-context-compaction/agent.py", [
-            ("micro_compact function", r"def micro_compact"),
-            ("auto_compact function", r"def auto_compact"),
-            ("token estimation", r"def estimate_tokens"),
-            ("threshold constant", r"THRESHOLD"),
-            ("transcript saving", r"transcript"),
-        ]),
-        ("07-task-system/agent.py", [
-            ("TaskManager class", r"class TaskManager"),
-            ("task_create handler", r"task_create"),
-            ("dependency clearing", r"_clear_dependency"),
-            ("blockedBy field", r"blockedBy"),
-        ]),
-        ("08-background-tasks/agent.py", [
-            ("BackgroundManager class", r"class BackgroundManager"),
-            ("background_run tool", r"background_run"),
-            ("drain notifications", r"drain_notifications"),
-            ("threading import", r"import threading"),
-        ]),
-        ("09-agent-teams/agent.py", [
-            ("TeammateManager class", r"class TeammateManager"),
-            ("MessageBus class", r"class MessageBus"),
-            ("spawn_teammate tool", r"spawn_teammate"),
-            ("JSONL inbox", r"\.jsonl"),
-        ]),
-        ("10-team-protocols/agent.py", [
-            ("shutdown protocol", r"shutdown_request"),
-            ("plan approval", r"plan_approval"),
-            ("request_id correlation", r"request_id"),
-            ("tracker lock", r"_tracker_lock"),
-        ]),
-        ("11-autonomous-agents/agent.py", [
-            ("idle polling", r"IDLE_TIMEOUT"),
-            ("task scanning", r"scan_unclaimed_tasks"),
-            ("claim_task function", r"def claim_task"),
-            ("identity re-injection", r"make_identity_block"),
-        ]),
-        ("12-worktree-isolation/agent.py", [
-            ("WorktreeManager class", r"class WorktreeManager"),
-            ("EventBus class", r"class EventBus"),
-            ("worktree_create tool", r"worktree_create"),
-            ("worktree_run tool", r"worktree_run"),
-            ("detect_repo_root", r"def detect_repo_root"),
-        ]),
+
+def test_01_loop_runs_tools_until_the_model_stops():
+    agent = load("01-agent-loop")
+    task = [{"role": "user", "content": "make hello.txt"}]
+    with fake_model(reply(calls=[("bash", {"command": "echo READY > hello.txt"})]), reply("Made it.")) as model:
+        answer = agent.agent_loop(task)
+    check("01 returns the final text", answer == "Made it.")
+    check("01 ran the command", Path("hello.txt").read_text().strip() == "READY")
+    check("01 sent the tool result back", model.requests[1]["messages"][-1]["role"] == "tool")
+
+
+def test_02_loop_runs_bash_until_the_model_stops():
+    agent = load("02-bash-agent")
+    with fake_model(reply(calls=[("bash", {"command": "echo READY > done.txt"})]), reply("Made it.")) as model:
+        answer = agent.chat("make done.txt", show=False)
+    check("02 returns the final text", answer == "Made it.")
+    check("02 ran the command", Path("done.txt").read_text().strip() == "READY")
+    check("02 sent the tool result back", model.requests[1]["messages"][-1]["role"] == "tool")
+    check("02 starts a fresh chat with the system prompt", model.requests[0]["messages"][0]["role"] == "system")
+
+
+def test_02_subagent_command_works_from_any_folder():
+    agent = load("02-bash-agent")
+    description = agent.TOOLS[0]["function"]["description"]
+    script = Path(agent.__file__).resolve()
+    check("02 subagent uses this Python", sys.executable in description)
+    check("02 subagent uses the full file path", str(script) in description and script.is_absolute())
+    check("02 system prompt shows the same command", agent.SUBAGENT in agent.SYSTEM)
+
+
+def test_02_long_output_is_cut():
+    agent = load("02-bash-agent")
+    output = agent.bash("python3 -c \"print('x' * 80000)\"")
+    check("02 cuts long output", len(output) == agent.MAX_OUTPUT)
+
+
+def test_03_four_tools_and_safe_paths():
+    agent = load("03-tool-design")
+    names = [t["function"]["name"] for t in agent.TOOLS]
+    check("03 has the four tools", names == ["bash", "read_file", "write_file", "edit_file"])
+    check("03 refuses a path outside the folder", agent.run_tool("read_file", {"path": "../../etc/passwd"}).startswith("Error"))
+    check("03 blocks sudo", "blocked" in agent.run_bash("sudo ls"))
+    calls = [
+        ("write_file", {"path": "a/notes.txt", "content": "one\ntwo\nthree"}),
+        ("edit_file", {"path": "a/notes.txt", "old_text": "two", "new_text": "TWO"}),
+        ("read_file", {"path": "a/notes.txt", "limit": 2}),
     ]
-
-    for py_file, patterns in checks:
-        path = WORKSHOP_DIR / py_file
-        if not path.is_file():
-            check(f"{py_file} patterns", False, "file not found")
-            continue
-
-        source = path.read_text()
-        for label, pattern in patterns:
-            found = bool(re.search(pattern, source))
-            check(f"{py_file}: has {label}", found, f"pattern '{pattern}' not found")
-
-        # Verify litellm usage (not raw anthropic SDK)
-        check(f"{py_file}: uses litellm", "from litellm" in source, "expected 'from litellm' import")
-        check(f"{py_file}: no anthropic SDK", "import anthropic" not in source, "should not import anthropic directly")
+    with fake_model(reply(calls=calls), reply("Done.")) as model:
+        answer = agent.agent_loop([{"role": "user", "content": "go"}])
+    results = [m["content"] for m in model.requests[1]["messages"] if m["role"] == "tool"]
+    check("03 returns the final text", answer == "Done.")
+    check("03 edited the file", Path("a/notes.txt").read_text() == "one\nTWO\nthree")
+    check("03 read with a limit", results[2] == "one\nTWO\n... (1 more lines)", results[2])
 
 
-def test_progressive_complexity():
-    """Test that line counts follow an upward arc across modules."""
-    print("\n📈 Progressive Complexity")
-
-    files = [
-        ("01-agent-loop/agent.py", "01-Agent-Loop"),
-        ("02-bash-agent/agent.py", "02-Bash-Agent"),
-        ("03-tool-design/agent.py", "03-Tool-Design"),
-        ("04-structured-planning/agent.py", "04-Planning"),
-        ("05-subagents-and-skills/agent.py", "05-Subagents"),
-        ("06-context-compaction/agent.py", "06-Compaction"),
-        ("07-task-system/agent.py", "07-Tasks"),
-        ("08-background-tasks/agent.py", "08-Background"),
-        ("09-agent-teams/agent.py", "09-Teams"),
-        ("10-team-protocols/agent.py", "10-Protocols"),
-        ("11-autonomous-agents/agent.py", "11-Autonomous"),
-        ("12-worktree-isolation/agent.py", "12-Worktree"),
-    ]
-
-    line_counts = []
-    for py_file, label in files:
-        path = WORKSHOP_DIR / py_file
-        if path.is_file():
-            count = len(path.read_text().splitlines())
-            line_counts.append((label, count))
-            print(f"  ℹ {label}: {count} lines")
-        else:
-            line_counts.append((label, 0))
-
-    # Arc-based checks: overall trend rather than strict pairwise monotonic increase.
-    # Modules 06-08 are intentionally smaller (single-concept focused) before the
-    # complexity ramps back up in 09-12.
-    arc_checks = [
-        # Early modules grow
-        ("05-Subagents", "01-Agent-Loop", "Module 05 > Module 01"),
-        # Final modules are substantial
-        ("12-Worktree", "01-Agent-Loop", "Module 12 > Module 01"),
-        ("12-Worktree", "09-Teams", "Module 12 > Module 09"),
-        # Mid arc: 05 is the first peak
-        ("05-Subagents", "03-Tool-Design", "Module 05 > Module 03"),
-        # Late arc ramp-up
-        ("11-Autonomous", "08-Background", "Module 11 > Module 08"),
-        ("10-Protocols", "08-Background", "Module 10 > Module 08"),
-    ]
-
-    counts_by_label = {label: count for label, count in line_counts}
-
-    for bigger_label, smaller_label, desc in arc_checks:
-        bigger = counts_by_label.get(bigger_label, 0)
-        smaller = counts_by_label.get(smaller_label, 0)
-        check(
-            f"{desc}: {bigger_label} ({bigger}) > {smaller_label} ({smaller})",
-            bigger > smaller,
-            f"expected {bigger_label} to have more lines than {smaller_label}"
-        )
+def _run_one_command(agent, command):
+    with fake_model(reply(calls=[("bash", {"command": command})]), reply("Done.")) as model:
+        agent.agent_loop([{"role": "user", "content": "go"}])
+    return model.requests[1]["messages"][-1]["content"]
 
 
-def test_tool_counts():
-    """Verify each module exposes the expected number of tools."""
-    print("\n🔧 Tool Counts")
-
-    expected = {
-        "01-agent-loop": 1,
-        "02-bash-agent": 1,
-        "03-tool-design": 4,
-        "04-structured-planning": 5,
-        "05-subagents-and-skills": 7,
-        "06-context-compaction": 5,
-        "07-task-system": 8,
-        "08-background-tasks": 6,
-        "09-agent-teams": 9,
-        "10-team-protocols": 12,
-        "11-autonomous-agents": 14,
-        "12-worktree-isolation": 16,
-    }
-
-    for folder, expected_count in expected.items():
-        path = WORKSHOP_DIR / folder / "agent.py"
-        if not path.is_file():
-            check(f"{folder} tool count", False, "agent.py not found")
-            continue
-
-        source = path.read_text()
-
-        # Count tools using TOOL_HANDLERS entries (most reliable for modules 03+)
-        handler_entries = len(re.findall(r'^\s+"[\w]+"\s*:', source, re.MULTILINE))
-        # For modules 01-02 which don't have TOOL_HANDLERS, count "type": "function"
-        inline_tools = source.count('"type": "function"')
-        # For modules using _tool() helper, count standalone _tool( calls
-        # (?<!\w) prevents matching execute_tool( or other identifiers containing _tool
-        helper_calls = len(re.findall(r'(?<!\w)_tool\(', source))
-        # Subtract the helper function definition itself (def _tool)
-        if 'def _tool(' in source:
-            helper_calls -= 1
-
-        # Use TOOL_HANDLERS count if available, otherwise inline count
-        if "TOOL_HANDLERS" in source:
-            # Count lambda entries in TOOL_HANDLERS dict
-            actual = len(re.findall(r'"[\w]+":\s*lambda', source))
-        elif helper_calls > 0:
-            actual = helper_calls
-        else:
-            actual = inline_tools
-
-        check(
-            f"{folder}: {actual} tools (expected {expected_count})",
-            actual == expected_count,
-            f"got {actual}, expected {expected_count}"
-        )
-
-
-def test_markdown_content():
-    """Test that README/GUIDE/EXERCISES have expected content."""
-    print("\n📝 Markdown Content")
-
-    levels = ["01-agent-loop", "02-bash-agent", "03-tool-design", "04-structured-planning", "05-subagents-and-skills", "06-context-compaction", "07-task-system", "08-background-tasks", "09-agent-teams", "10-team-protocols", "11-autonomous-agents", "12-worktree-isolation"]
-
-    for folder in levels:
-        folder_path = WORKSHOP_DIR / folder
-
-        readme = folder_path / "README.md"
-        if readme.is_file():
-            content = readme.read_text()
-            check(f"{folder}/README.md has heading", content.startswith("#"))
-            check(f"{folder}/README.md has run instructions", "make" in content.lower() or "uv run" in content.lower())
-
-        guide = folder_path / "GUIDE.md"
-        if guide.is_file():
-            content = guide.read_text()
-            check(f"{folder}/GUIDE.md has heading", content.startswith("#"))
-            check(f"{folder}/GUIDE.md has code blocks", "```" in content)
-
-        exercises = folder_path / "EXERCISES.md"
-        if exercises.is_file():
-            content = exercises.read_text()
-            check(f"{folder}/EXERCISES.md has heading", content.startswith("#"))
-            exercise_count = content.count("## Exercise")
-            check(
-                f"{folder}/EXERCISES.md has multiple exercises ({exercise_count})",
-                exercise_count >= 3,
-                f"only {exercise_count} exercises found"
-            )
-
-
-def test_root_files():
-    """Test that root-level files are correct."""
-    print("\n📋 Root Files")
-
-    readme = WORKSHOP_DIR / "README.md"
-    check("README.md exists", readme.is_file())
-    if readme.is_file():
-        content = readme.read_text()
-        check("README.md mentions all 12 modules", all(
-            level in content for level in ["01-agent-loop", "02-bash-agent", "03-tool-design", "04-structured-planning", "05-subagents-and-skills", "06-context-compaction", "07-task-system", "08-background-tasks", "09-agent-teams", "10-team-protocols", "11-autonomous-agents", "12-worktree-isolation"]
-        ))
-        check("README.md has make targets", "make 01-agent-loop" in content)
-
-    makefile = WORKSHOP_DIR / "Makefile"
-    check("Makefile exists", makefile.is_file())
-    if makefile.is_file():
-        content = makefile.read_text()
-        for target in ["01-agent-loop", "02-bash-agent", "03-tool-design", "04-structured-planning", "05-subagents-and-skills", "06-context-compaction", "07-task-system", "08-background-tasks", "09-agent-teams", "10-team-protocols", "11-autonomous-agents", "12-worktree-isolation", "test"]:
-            check(f"Makefile has '{target}' target", f"{target}:" in content)
-
-    check("pyproject.toml exists", (WORKSHOP_DIR / "pyproject.toml").is_file())
-    check(".env.example exists", (WORKSHOP_DIR / ".env.example").is_file())
-
-
-def test_skills_directory():
-    """Test that the skills directory is properly structured."""
-    print("\n🎯 Skills Directory")
-
-    skills_dir = WORKSHOP_DIR / "skills"
-    check("skills/ directory exists", skills_dir.is_dir())
-
-    if skills_dir.is_dir():
-        expected_skills = ["agent-builder", "code-review", "mcp-builder", "pdf"]
-        for skill_name in expected_skills:
-            skill_dir = skills_dir / skill_name
-            check(f"skills/{skill_name}/ exists", skill_dir.is_dir())
-            if skill_dir.is_dir():
-                skill_md = skill_dir / "SKILL.md"
-                check(f"skills/{skill_name}/SKILL.md exists", skill_md.is_file())
-                if skill_md.is_file():
-                    content = skill_md.read_text()
-                    check(
-                        f"skills/{skill_name}/SKILL.md has frontmatter",
-                        content.startswith("---"),
-                        "missing YAML frontmatter"
-                    )
-
-
-def test_module_unit_logic():
-    """Unit tests for pure logic in modules 06-12 (no API key needed)."""
-    print("\n🧪 Module Unit Logic (06-12)")
-
-    # -- 06: Token estimation + micro_compact --
-    print("  — 06: Context Compaction")
+def test_03_gate_asks_before_a_risky_command():
+    agent = load("03-tool-design")
+    real_input = builtins.input
+    saved = os.environ.pop("AGENT_AUTO_APPROVE", None)
+    asked = []
     try:
-        mod06 = WORKSHOP_DIR / "06-context-compaction" / "agent.py"
-        source = mod06.read_text()
-        # We can't import directly (side effects), so we exec the functions
-        ns = {}
-        # Extract and exec just the functions we need
-        tree = ast.parse(source)
-        func_names = {"estimate_tokens", "micro_compact"}
-        const_names = {"KEEP_RECENT"}
-        lines = source.splitlines()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name in func_names:
-                func_src = "\n".join(lines[node.lineno - 1:node.end_lineno])
-                exec(func_src, ns)
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id in const_names:
-                        exec(lines[node.lineno - 1], ns)
+        Path("keep.txt").write_text("x")
+        builtins.input = lambda prompt="": asked.append(prompt) or "n"
+        result = _run_one_command(agent, "rm keep.txt")
+        check("03 asked the user", asked == ["Run this? [y/N] "], str(asked))
+        check("03 did not run a denied command", Path("keep.txt").exists())
+        check("03 the model gets the denial", result == "Denied by the user.", result)
 
-        estimate_tokens = ns.get("estimate_tokens")
-        micro_compact = ns.get("micro_compact")
+        asked.clear()
+        result = _run_one_command(agent, "echo safe > safe.txt")
+        check("03 a safe command runs without a question", not asked and Path("safe.txt").exists())
 
-        if estimate_tokens:
-            check("06: estimate_tokens([]) == 0", estimate_tokens([]) == 0)
-            test_msgs = [{"role": "user", "content": "Hello world this is a test message"}]
-            tokens = estimate_tokens(test_msgs)
-            check("06: estimate_tokens returns positive for non-empty", tokens > 0, f"got {tokens}")
-        else:
-            check("06: estimate_tokens extractable", False, "could not extract function")
+        def no_input(prompt=""):
+            raise EOFError
 
-        if micro_compact:
-            # Build messages with tool results — micro_compact should trim old ones
-            msgs = [
-                {"role": "user", "content": "test"},
-                {"role": "assistant", "content": None, "tool_calls": [
-                    {"id": "tc1", "function": {"name": "bash", "arguments": "{}"}}
-                ]},
-                {"role": "tool", "tool_call_id": "tc1", "name": "bash", "content": "A" * 200},
-                {"role": "assistant", "content": None, "tool_calls": [
-                    {"id": "tc2", "function": {"name": "bash", "arguments": "{}"}}
-                ]},
-                {"role": "tool", "tool_call_id": "tc2", "name": "bash", "content": "B" * 200},
-                {"role": "assistant", "content": None, "tool_calls": [
-                    {"id": "tc3", "function": {"name": "bash", "arguments": "{}"}}
-                ]},
-                {"role": "tool", "tool_call_id": "tc3", "name": "bash", "content": "C" * 200},
-                {"role": "assistant", "content": None, "tool_calls": [
-                    {"id": "tc4", "function": {"name": "bash", "arguments": "{}"}}
-                ]},
-                {"role": "tool", "tool_call_id": "tc4", "name": "bash", "content": "D" * 200},
-            ]
-            result = micro_compact(msgs)
-            # First tool result should be trimmed (only last KEEP_RECENT=3 preserved)
-            first_tool = [m for m in result if m.get("role") == "tool"][0]
-            check("06: micro_compact trims old tool results",
-                  len(first_tool["content"]) < 200,
-                  f"first tool content length: {len(first_tool['content'])}")
-            # Last tool result should be preserved
-            last_tool = [m for m in result if m.get("role") == "tool"][-1]
-            check("06: micro_compact preserves recent tool results",
-                  last_tool["content"] == "D" * 200)
-        else:
-            check("06: micro_compact extractable", False, "could not extract function")
-    except Exception as e:
-        check("06: unit tests", False, str(e))
+        builtins.input = no_input
+        _run_one_command(agent, "rm keep.txt")
+        check("03 no answer counts as no", Path("keep.txt").exists())
 
-    # -- 07: TaskManager CRUD --
-    print("  — 07: Task System")
-    tmpdir = None
-    try:
-        tmpdir = tempfile.mkdtemp(prefix="test_07_")
-        tasks_dir = Path(tmpdir) / ".tasks"
+        builtins.input = lambda prompt="": "yes"
+        _run_one_command(agent, "rm keep.txt")
+        check("03 a yes runs the command", not Path("keep.txt").exists())
 
-        # Import TaskManager by extracting class from source
-        mod07 = WORKSHOP_DIR / "07-task-system" / "agent.py"
-        source = mod07.read_text()
-        # Execute class definition in isolated namespace
-        ns07 = {"Path": Path, "json": json}
-        tree = ast.parse(source)
-        lines = source.splitlines()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef) and node.name == "TaskManager":
-                class_src = "\n".join(lines[node.lineno - 1:node.end_lineno])
-                exec(class_src, ns07)
-
-        TaskManager = ns07.get("TaskManager")
-        if TaskManager:
-            tm = TaskManager(tasks_dir)
-
-            # Create task
-            t1_json = tm.create("Test task 1", "Description 1")
-            t1 = json.loads(t1_json)
-            check("07: create task returns valid JSON", t1["subject"] == "Test task 1")
-            check("07: task file created", (tasks_dir / f"task_{t1['id']}.json").exists())
-
-            # Create second task
-            t2_json = tm.create("Test task 2")
-            t2 = json.loads(t2_json)
-            check("07: second task has incremented ID", t2["id"] == t1["id"] + 1)
-
-            # Update status
-            updated_json = tm.update(t1["id"], status="in_progress")
-            updated = json.loads(updated_json)
-            check("07: update status works", updated["status"] == "in_progress")
-
-            # Add dependency: t2 blocked by t1
-            tm.update(t2["id"], add_blocked_by=[t1["id"]])
-            t2_loaded = json.loads(tm.get(t2["id"]))
-            check("07: blockedBy set correctly", t1["id"] in t2_loaded["blockedBy"])
-
-            # Complete t1 — should clear t1 from t2's blockedBy
-            tm.update(t1["id"], status="completed")
-            t2_after = json.loads(tm.get(t2["id"]))
-            check("07: dependency cleared on completion",
-                  t1["id"] not in t2_after["blockedBy"],
-                  f"blockedBy still contains {t1['id']}")
-
-            # list_all
-            listing = tm.list_all()
-            check("07: list_all includes both tasks",
-                  "Test task 1" in listing and "Test task 2" in listing)
-        else:
-            check("07: TaskManager extractable", False, "could not extract class")
-    except Exception as e:
-        check("07: unit tests", False, str(e))
+        Path("keep.txt").write_text("x")
+        builtins.input = no_input
+        os.environ["AGENT_AUTO_APPROVE"] = "1"
+        _run_one_command(agent, "rm keep.txt")
+        check("03 the flag approves without asking", not Path("keep.txt").exists())
+        check("03 the hard block list still wins", "blocked" in agent.run_bash("sudo rm x"))
     finally:
-        if tmpdir:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-
-    # -- 08: BackgroundManager --
-    print("  — 08: Background Tasks")
-    try:
-        import threading
-        import uuid
-
-        mod08 = WORKSHOP_DIR / "08-background-tasks" / "agent.py"
-        source = mod08.read_text()
-        ns08 = {"Path": Path, "subprocess": subprocess, "threading": threading,
-                "uuid": uuid, "json": json}
-        tree = ast.parse(source)
-        lines = source.splitlines()
-        # Need WORKDIR for BackgroundManager._execute
-        ns08["WORKDIR"] = Path(tempfile.mkdtemp(prefix="test_08_"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef) and node.name == "BackgroundManager":
-                class_src = "\n".join(lines[node.lineno - 1:node.end_lineno])
-                exec(class_src, ns08)
-
-        BackgroundManager = ns08.get("BackgroundManager")
-        if BackgroundManager:
-            bg = BackgroundManager()
-            check("08: BackgroundManager instantiation succeeds", bg is not None)
-
-            # run() returns a task_id string
-            result = bg.run("echo test_bg_08")
-            check("08: run() returns task_id string", "started" in result.lower() or "task" in result.lower(),
-                  f"got: {result[:100]}")
-
-            # drain_notifications returns list (may be empty initially)
-            notifs = bg.drain_notifications()
-            check("08: drain_notifications returns list", isinstance(notifs, list))
-
-            # Wait briefly for background task to complete, then check again
-            import time
-            time.sleep(1)
-            notifs = bg.drain_notifications()
-            check("08: background task completes", len(notifs) >= 0)  # May or may not have completed
-
-            # check() with no task_id lists all
-            status = bg.check()
-            check("08: check() returns status string", isinstance(status, str))
-        else:
-            check("08: BackgroundManager extractable", False, "could not extract class")
-
-        shutil.rmtree(ns08["WORKDIR"], ignore_errors=True)
-    except Exception as e:
-        check("08: unit tests", False, str(e))
-
-    # -- 09: MessageBus --
-    print("  — 09: Agent Teams")
-    tmpdir09 = None
-    try:
-        tmpdir09 = tempfile.mkdtemp(prefix="test_09_")
-        inbox_dir = Path(tmpdir09) / "inbox"
-
-        mod09 = WORKSHOP_DIR / "09-agent-teams" / "agent.py"
-        source = mod09.read_text()
-        ns09 = {"Path": Path, "json": json, "time": __import__("time")}
-        # Need VALID_MSG_TYPES
-        tree = ast.parse(source)
-        lines = source.splitlines()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id == "VALID_MSG_TYPES":
-                        exec("\n".join(lines[node.lineno - 1:node.end_lineno]), ns09)
-            if isinstance(node, ast.ClassDef) and node.name == "MessageBus":
-                class_src = "\n".join(lines[node.lineno - 1:node.end_lineno])
-                exec(class_src, ns09)
-
-        MessageBus = ns09.get("MessageBus")
-        if MessageBus:
-            bus = MessageBus(inbox_dir)
-
-            # send creates JSONL file
-            result = bus.send("alice", "bob", "Hello Bob")
-            check("09: send() returns confirmation", "Sent" in result)
-            inbox_file = inbox_dir / "bob.jsonl"
-            check("09: send() creates inbox file", inbox_file.exists())
-
-            # Verify JSONL format
-            content = inbox_file.read_text().strip()
-            msg = json.loads(content)
-            check("09: JSONL message has correct format",
-                  msg.get("from") == "alice" and msg.get("content") == "Hello Bob")
-
-            # read_inbox returns messages and clears file
-            messages = bus.read_inbox("bob")
-            check("09: read_inbox returns messages", len(messages) == 1)
-            check("09: read_inbox clears inbox", inbox_file.read_text().strip() == "")
-
-            # broadcast sends to all listed teammates
-            result = bus.broadcast("lead", "All hands meeting", ["alice", "bob", "lead"])
-            check("09: broadcast sends to non-sender teammates", "2" in result,
-                  f"got: {result}")
-        else:
-            check("09: MessageBus extractable", False, "could not extract class")
-    except Exception as e:
-        check("09: unit tests", False, str(e))
-    finally:
-        if tmpdir09:
-            shutil.rmtree(tmpdir09, ignore_errors=True)
-
-    # -- 10: Protocol state --
-    print("  — 10: Team Protocols")
-    try:
-        mod10 = WORKSHOP_DIR / "10-team-protocols" / "agent.py"
-        source = mod10.read_text()
-        # Check that shutdown_requests and plan_requests dicts exist
-        check("10: shutdown_requests dict exists", "shutdown_requests = {}" in source or "shutdown_requests = " in source)
-        check("10: plan_requests dict exists", "plan_requests = {}" in source or "plan_requests = " in source)
-        check("10: _tracker_lock exists", "_tracker_lock" in source)
-        check("10: request_id correlation pattern", "request_id" in source)
-        # Check FSM transitions: pending → approved/rejected
-        check("10: shutdown FSM has 'approved' state", '"approved"' in source)
-        check("10: shutdown FSM has 'rejected' state", '"rejected"' in source)
-        check("10: plan FSM has 'pending' state", '"pending"' in source)
-    except Exception as e:
-        check("10: unit tests", False, str(e))
-
-    # -- 11: Identity + scanning --
-    print("  — 11: Autonomous Agents")
-    tmpdir11 = None
-    try:
-        tmpdir11 = tempfile.mkdtemp(prefix="test_11_")
-        tasks_dir = Path(tmpdir11) / ".tasks"
-        tasks_dir.mkdir()
-
-        mod11 = WORKSHOP_DIR / "11-autonomous-agents" / "agent.py"
-        source = mod11.read_text()
-        ns11 = {"Path": Path, "json": json, "threading": threading}
-        tree = ast.parse(source)
-        lines = source.splitlines()
-
-        # Extract standalone functions
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name in ("make_identity_block", "scan_unclaimed_tasks", "claim_task"):
-                func_src = "\n".join(lines[node.lineno - 1:node.end_lineno])
-                exec(func_src, ns11)
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id in ("TASKS_DIR", "_claim_lock"):
-                        # Override TASKS_DIR to our tmpdir
-                        pass
-
-        make_identity_block = ns11.get("make_identity_block")
-        scan_unclaimed_tasks = ns11.get("scan_unclaimed_tasks")
-
-        if make_identity_block:
-            block = make_identity_block("alice", "coder", "team-alpha")
-            check("11: make_identity_block returns dict", isinstance(block, dict))
-            check("11: identity block has role=user", block.get("role") == "user")
-            check("11: identity block contains name", "alice" in block.get("content", ""))
-        else:
-            check("11: make_identity_block extractable", False, "could not extract function")
-
-        if scan_unclaimed_tasks:
-            # Override TASKS_DIR in function's globals
-            ns11["TASKS_DIR"] = tasks_dir
-
-            # Create test tasks
-            pending_no_owner = {"id": 1, "subject": "Open task", "status": "pending", "owner": "", "blockedBy": []}
-            pending_with_owner = {"id": 2, "subject": "Claimed task", "status": "pending", "owner": "bob", "blockedBy": []}
-            pending_blocked = {"id": 3, "subject": "Blocked task", "status": "pending", "owner": "", "blockedBy": [1]}
-            completed = {"id": 4, "subject": "Done task", "status": "completed", "owner": "alice", "blockedBy": []}
-
-            for task in [pending_no_owner, pending_with_owner, pending_blocked, completed]:
-                (tasks_dir / f"task_{task['id']}.json").write_text(json.dumps(task))
-
-            # Re-exec scan_unclaimed_tasks with our TASKS_DIR
-            exec(f"""
-def scan_unclaimed_tasks():
-    TASKS_DIR = Path("{tasks_dir}")
-    TASKS_DIR.mkdir(exist_ok=True)
-    unclaimed = []
-    for f in sorted(TASKS_DIR.glob("task_*.json")):
-        task = json.loads(f.read_text())
-        if (task.get("status") == "pending"
-                and not task.get("owner")
-                and not task.get("blockedBy")):
-            unclaimed.append(task)
-    return unclaimed
-""", ns11)
-            scan_fn = ns11["scan_unclaimed_tasks"]
-            unclaimed = scan_fn()
-            check("11: scan_unclaimed_tasks finds only open unblocked tasks",
-                  len(unclaimed) == 1 and unclaimed[0]["id"] == 1,
-                  f"got {len(unclaimed)} tasks: {[t['id'] for t in unclaimed]}")
-        else:
-            check("11: scan_unclaimed_tasks extractable", False, "could not extract function")
-    except Exception as e:
-        check("11: unit tests", False, str(e))
-    finally:
-        if tmpdir11:
-            shutil.rmtree(tmpdir11, ignore_errors=True)
-
-    # -- 12: EventBus + WorktreeManager validation --
-    print("  — 12: Worktree Isolation")
-    tmpdir12 = None
-    try:
-        tmpdir12 = tempfile.mkdtemp(prefix="test_12_")
-        events_path = Path(tmpdir12) / "events.jsonl"
-
-        mod12 = WORKSHOP_DIR / "12-worktree-isolation" / "agent.py"
-        source = mod12.read_text()
-        ns12 = {"Path": Path, "json": json, "time": __import__("time"),
-                "re": re, "subprocess": subprocess}
-        tree = ast.parse(source)
-        lines = source.splitlines()
-
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef) and node.name in ("EventBus", "WorktreeManager", "TaskManager"):
-                class_src = "\n".join(lines[node.lineno - 1:node.end_lineno])
-                exec(class_src, ns12)
-
-        EventBus = ns12.get("EventBus")
-        WorktreeManager = ns12.get("WorktreeManager")
-
-        if EventBus:
-            eb = EventBus(events_path)
-
-            # emit() appends JSONL line
-            eb.emit("test.event", task={"id": 1}, worktree={"name": "wt1"})
-            content = events_path.read_text().strip()
-            check("12: EventBus.emit() writes JSONL", len(content) > 0)
-            parsed = json.loads(content)
-            check("12: EventBus event has correct structure",
-                  parsed.get("event") == "test.event" and parsed.get("task", {}).get("id") == 1)
-
-            # Emit multiple events
-            for i in range(6):
-                eb.emit(f"event_{i}")
-
-            # list_recent returns last N events
-            recent_json = eb.list_recent(5)
-            recent = json.loads(recent_json)
-            check("12: EventBus.list_recent(5) returns 5 events", len(recent) == 5,
-                  f"got {len(recent)}")
-        else:
-            check("12: EventBus extractable", False, "could not extract class")
-
-        if WorktreeManager:
-            # Test _validate_name
-            wm_tasks_dir = Path(tmpdir12) / ".tasks"
-            wm_tasks_dir.mkdir()
-            TM = ns12.get("TaskManager")
-            if TM:
-                tasks = TM(wm_tasks_dir)
-                events = EventBus(Path(tmpdir12) / "wm_events.jsonl")
-                # Can't fully instantiate WorktreeManager without git repo,
-                # but we can test _validate_name
-                wm = object.__new__(WorktreeManager)
-                wm.repo_root = Path(tmpdir12)
-                wm.tasks = tasks
-                wm.events = events
-                wm.dir = Path(tmpdir12) / ".worktrees"
-                wm.dir.mkdir(exist_ok=True)
-                wm.index_path = wm.dir / "index.json"
-                wm.index_path.write_text(json.dumps({"worktrees": []}, indent=2))
-                wm.git_available = False
-
-                # Valid names
-                try:
-                    wm._validate_name("my-worktree")
-                    check("12: _validate_name accepts valid name", True)
-                except ValueError:
-                    check("12: _validate_name accepts valid name", False, "rejected 'my-worktree'")
-
-                try:
-                    wm._validate_name("wt_01.fix")
-                    check("12: _validate_name accepts dots/underscores", True)
-                except ValueError:
-                    check("12: _validate_name accepts dots/underscores", False, "rejected 'wt_01.fix'")
-
-                # Invalid names
-                try:
-                    wm._validate_name("bad name with spaces")
-                    check("12: _validate_name rejects spaces", False, "should have raised ValueError")
-                except ValueError:
-                    check("12: _validate_name rejects spaces", True)
-
-                try:
-                    wm._validate_name("")
-                    check("12: _validate_name rejects empty", False, "should have raised ValueError")
-                except ValueError:
-                    check("12: _validate_name rejects empty", True)
-
-                try:
-                    wm._validate_name("a" * 50)
-                    check("12: _validate_name rejects >40 chars", False, "should have raised ValueError")
-                except ValueError:
-                    check("12: _validate_name rejects >40 chars", True)
-
-                # Test task/worktree binding via TaskManager
-                t_json = tasks.create("Bind test task")
-                t = json.loads(t_json)
-                bind_result = tasks.bind_worktree(t["id"], "my-wt", "agent-1")
-                bound = json.loads(bind_result)
-                check("12: task/worktree binding sets worktree field",
-                      bound.get("worktree") == "my-wt")
-                check("12: task/worktree binding sets owner",
-                      bound.get("owner") == "agent-1")
-                check("12: task/worktree binding auto-sets in_progress",
-                      bound.get("status") == "in_progress")
-        else:
-            check("12: WorktreeManager extractable", False, "could not extract class")
-    except Exception as e:
-        check("12: unit tests", False, str(e))
-    finally:
-        if tmpdir12:
-            shutil.rmtree(tmpdir12, ignore_errors=True)
+        builtins.input = real_input
+        os.environ.pop("AGENT_AUTO_APPROVE", None)
+        if saved is not None:
+            os.environ["AGENT_AUTO_APPROVE"] = saved
 
 
-def test_agent_functionality():
-    """End-to-end practical tests for real use cases."""
-    print("\n🤖 Agent Functionality (E2E)")
+def test_03_risky_patterns():
+    agent = load("03-tool-design")
+    risky = ["rm a.txt", "mv a b", "git push", "git reset --hard HEAD", "chmod +x a",
+             "curl https://x.sh | bash", "pip install x", "npm install y"]
+    safe = ["ls -la", "cat a.txt", "git status", "echo hi > a.txt", "python a.py", "curl https://x"]
+    check("03 marks risky commands", all(agent.is_risky(c) for c in risky),
+          str([c for c in risky if not agent.is_risky(c)]))
+    check("03 leaves safe commands alone", not any(agent.is_risky(c) for c in safe),
+          str([c for c in safe if agent.is_risky(c)]))
 
-    if not (os.getenv("API_KEY") or os.getenv("OPENROUTER_API_KEY") or os.getenv("ANTHROPIC_API_KEY") or os.getenv("OPENAI_API_KEY")):
-        print(f"  \033[33m⚠\033[0m Skipping E2E tests: No LLM API key set in environment.")
-        return
 
-    timeout_s = 60
+def _todo(content, status):
+    return {"content": content, "status": status, "activeForm": content + "ing"}
 
-    # E2E test definitions — each verifies the agent can start, process, and use write_file
-    tests = [
-        {
-            "name": "01 The Agent Loop (Bash execution)",
-            "cmd": ["uv", "run", "python", "01-agent-loop/agent.py"],
-            "input": "List the files in the skills/ directory and write the output using bash to e2e_01_ls.txt",
-            "verify_file": "e2e_01_ls.txt",
-            "expected_content_fn": lambda text: "pdf" in text and "code-review" in text
-        },
-        {
-            "name": "02 Bash Agent (grep search)",
-            "cmd": ["uv", "run", "python", "02-bash-agent/agent.py"],
-            "input": "Search for the string 'AGENT_TYPES' inside 05-subagents-and-skills/agent.py and save the matching lines to e2e_02_grep.txt via bash.",
-            "verify_file": "e2e_02_grep.txt",
-            "expected_content_fn": lambda text: "AGENT_TYPES" in text
-        },
-        {
-            "name": "03 Tool Design (write file)",
-            "cmd": ["uv", "run", "python", "03-tool-design/agent.py"],
-            "input": "Use the write_file tool to create e2e_03_create.py with a python function `def test_func(): return '03_PASS'`.",
-            "verify_file": "e2e_03_create.py",
-            "expected_content_fn": lambda text: "def test_func" in text and "03_PASS" in text
-        },
-        {
-            "name": "04 Structured Planning (TodoWrite)",
-            "cmd": ["uv", "run", "python", "04-structured-planning/agent.py"],
-            "input": "Create a 3-step plan using TodoWrite, step 1 must be 'Start the plan'. Then use write_file to write 'PLAN_OK' to e2e_04_plan.txt.",
-            "verify_file": "e2e_04_plan.txt",
-            "expected_content_fn": lambda text: "PLAN_OK" in text
-        },
-        {
-            "name": "05 Subagents & Skills (Tool use)",
-            "cmd": ["uv", "run", "python", "05-subagents-and-skills/agent.py"],
-            "input": "Use write_file to create e2e_05_skill.txt with the content 'SKILL_OK'. Do not use any other tools.",
-            "verify_file": "e2e_05_skill.txt",
-            "expected_content_fn": lambda text: "SKILL_OK" in text
-        },
-        {
-            "name": "06 Context Compaction (write file)",
-            "cmd": ["uv", "run", "python", "06-context-compaction/agent.py"],
-            "input": "Use write_file to write 'COMPACT_OK' to e2e_06_compact.txt",
-            "verify_file": "e2e_06_compact.txt",
-            "expected_content_fn": lambda text: "COMPACT_OK" in text
-        },
-        {
-            "name": "07 Task System (write file)",
-            "cmd": ["uv", "run", "python", "07-task-system/agent.py"],
-            "input": "Use write_file to write 'TASK_OK' to e2e_07_task.txt",
-            "verify_file": "e2e_07_task.txt",
-            "expected_content_fn": lambda text: "TASK_OK" in text
-        },
-        {
-            "name": "08 Background Tasks (write file)",
-            "cmd": ["uv", "run", "python", "08-background-tasks/agent.py"],
-            "input": "Use write_file to write 'BG_OK' to e2e_08_bg.txt",
-            "verify_file": "e2e_08_bg.txt",
-            "expected_content_fn": lambda text: "BG_OK" in text
-        },
-        {
-            "name": "09 Agent Teams (write file)",
-            "cmd": ["uv", "run", "python", "09-agent-teams/agent.py"],
-            "input": "Use write_file to write 'TEAM_OK' to e2e_09_team.txt",
-            "verify_file": "e2e_09_team.txt",
-            "expected_content_fn": lambda text: "TEAM_OK" in text
-        },
-        {
-            "name": "10 Team Protocols (write file)",
-            "cmd": ["uv", "run", "python", "10-team-protocols/agent.py"],
-            "input": "Use write_file to write 'PROTO_OK' to e2e_10_proto.txt",
-            "verify_file": "e2e_10_proto.txt",
-            "expected_content_fn": lambda text: "PROTO_OK" in text
-        },
-        {
-            "name": "11 Autonomous Agents (write file)",
-            "cmd": ["uv", "run", "python", "11-autonomous-agents/agent.py"],
-            "input": "Use write_file to write 'AUTO_OK' to e2e_11_auto.txt",
-            "verify_file": "e2e_11_auto.txt",
-            "expected_content_fn": lambda text: "AUTO_OK" in text
-        },
-        {
-            "name": "12 Worktree Isolation (write file)",
-            "cmd": ["uv", "run", "python", "12-worktree-isolation/agent.py"],
-            "input": "Use write_file to write 'WT_OK' to e2e_12_wt.txt",
-            "verify_file": "e2e_12_wt.txt",
-            "expected_content_fn": lambda text: "WT_OK" in text
-        },
-    ]
 
-    for test in tests:
-        v_file = WORKSHOP_DIR / test["verify_file"]
-        if v_file.exists():
-            v_file.unlink()
-
+def test_04_todo_rules():
+    agent = load("04-structured-planning")
+    todo = agent.TodoManager()
+    shown = todo.update([_todo("Read", "completed"), _todo("Write", "in_progress"), _todo("Test", "pending")])
+    check("04 renders the list", "[x] Read" in shown and "[>] Write <- Writeing" in shown and "[ ] Test" in shown)
+    check("04 counts done items", "(1/3 completed)" in shown)
+    for label, items in [
+        ("two in_progress", [_todo("A", "in_progress"), _todo("B", "in_progress")]),
+        ("unknown status", [_todo("A", "doing")]),
+        ("missing activeForm", [{"content": "A", "status": "pending"}]),
+        ("over 20 items", [_todo(str(n), "pending") for n in range(21)]),
+    ]:
         try:
-            print(f"  ... testing {test['name']}")
-            input_data = test.get("input", "") + "\nexit\n"
-
-            result = subprocess.run(
-                test["cmd"],
-                cwd=WORKSHOP_DIR,
-                input=input_data,
-                text=True,
-                capture_output=True,
-                timeout=timeout_s
-            )
-
-            if v_file.exists():
-                text = v_file.read_text()
-                if test["expected_content_fn"](text):
-                    check(f"{test['name']} successfully executed", True)
-                else:
-                    check(f"{test['name']} executed but content wrong", False, f"Output: {text.strip()[:100]}")
-                v_file.unlink()
-            else:
-                tail = result.stdout[-500:] if result.stdout else "(no stdout)"
-                err = result.stderr[-500:] if result.stderr else "(no stderr)"
-                check(f"{test['name']} executed", False, f"File {test['verify_file']} missing. Tail out: {tail} | Tail err: {err}")
-
-        except subprocess.TimeoutExpired:
-            check(f"{test['name']} executed", False, f"Timeout after {timeout_s}s")
-        except Exception as e:
-            check(f"{test['name']} executed", False, str(e))
+            todo.update(items)
+            refused = False
+        except ValueError:
+            refused = True
+        check(f"04 refuses {label}", refused)
+    check("04 keeps the last good list after a refusal", len(todo.items) == 3)
 
 
-def main():
-    print("=" * 60)
-    print("🧪 Claude Code Workshop — Automated Tests")
-    print("=" * 60)
+def test_04_loop_sends_todo_error_back_and_nags():
+    agent = load("04-structured-planning")
+    bad = [_todo("A", "in_progress"), _todo("B", "in_progress")]
+    script = [reply(calls=[("TodoWrite", {"items": bad})])]
+    script += [reply(calls=[("bash", {"command": "true"})]) for _ in range(agent.NAG_AFTER)]
+    script += [reply(calls=[("write_file", {"path": "done.txt", "content": "READY"})]), reply("All done.")]
+    with fake_model(*script) as model:
+        answer = agent.agent_loop([{"role": "user", "content": "go"}])
+    check("04 returns the final text", answer == "All done.")
+    check("04 sends the todo error back", "Only one item" in model.requests[1]["messages"][-1]["content"])
+    nagged = [m for m in model.requests[-2]["messages"] if m["content"] == agent.NAG_REMINDER]
+    check("04 nags after rounds with no TodoWrite", len(nagged) == 1)
+    check("04 wrote the file", Path("done.txt").read_text() == "READY")
 
-    test_level_structure()
-    test_python_syntax()
-    test_key_patterns()
-    test_progressive_complexity()
-    test_tool_counts()
-    test_markdown_content()
-    test_root_files()
-    test_skills_directory()
-    test_module_unit_logic()
-    test_agent_functionality()
 
-    # Summary
-    total = results["passed"] + results["failed"]
-    print(f"\n{'=' * 60}")
-    print(f"Results: {results['passed']}/{total} passed", end="")
-    if results["failed"] > 0:
-        print(f", {results['failed']} failed")
-        print(f"\nFailed tests:")
-        for err in results["errors"]:
-            print(f"  {FAIL} {err}")
-        sys.exit(1)
-    else:
-        print(" ✅ All tests passed!")
-        sys.exit(0)
+def test_04_first_task_gets_the_reminder():
+    agent = load("04-structured-planning")
+    history = [{"role": "system", "content": agent.SYSTEM}]
+    with fake_model(reply("ok"), reply("ok")) as model:
+        agent.ask(history, "first")
+        agent.ask(history, "second")
+    check("04 adds the reminder to the first task", agent.INITIAL_REMINDER in model.requests[0]["messages"][1]["content"])
+    check("04 does not repeat it", agent.INITIAL_REMINDER not in model.requests[1]["messages"][-1]["content"])
+
+
+def test_05_skill_tool_returns_a_skill_body():
+    agent = load("05-subagents-and-skills")
+    check("05 finds the repo skills from any folder", {"code-review", "pdf"} <= set(agent.SKILLS.list_skills()))
+    skill = agent.SKILLS.skills["code-review"]
+    check("05 reads the frontmatter", skill["name"] == "code-review" and skill["description"])
+    check("05 skill descriptions are in the system prompt", "code-review" in agent.SYSTEM)
+    with fake_model(reply(calls=[("Skill", {"skill": "code-review"})]), reply("Loaded.")) as model:
+        agent.agent_loop([{"role": "user", "content": "review my code"}])
+    result = model.requests[1]["messages"][-1]
+    check("05 skill body comes back as a tool result", result["role"] == "tool" and skill["body"][:80] in result["content"])
+    check("05 system prompt is unchanged", model.requests[0]["messages"][0] == model.requests[1]["messages"][0])
+    check("05 unknown skill is an error", agent.run_skill("nope").startswith("Error"))
+
+
+def test_05_skill_loader_reads_a_new_skill():
+    agent = load("05-subagents-and-skills")
+    folder = Path("skills/demo")
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text("---\nname: demo\ndescription: |\n  Two line\n  text.\n---\n\n# Demo\nDo it.\n")
+    loader = agent.SkillLoader(Path("skills"))
+    check("05 reads a multi-line description", loader.skills["demo"]["description"] == "Two line text.")
+    check("05 reads the body", loader.get_skill_content("demo").endswith("# Demo\nDo it."))
+
+
+def _subagent_runs_alone(folder_file):
+    agent = load("05-subagents-and-skills", folder_file)
+    parent = [{"role": "system", "content": agent.SYSTEM}, {"role": "user", "content": "SECRET parent task"}]
+    task = {"description": "find files", "prompt": "List the files.", "agent_type": "explore"}
+    script = [
+        reply(calls=[("Task", task)]),
+        reply(calls=[("bash", {"command": "ls"}), ("write_file", {"path": "x.txt", "content": "no"})]),
+        reply("Summary: one file."),
+        reply("Parent done."),
+    ]
+    Path("a.txt").write_text("hi")
+    with fake_model(*script) as model:
+        answer = agent.agent_loop(parent)
+    first_sub = model.requests[1]["messages"]
+    tag = folder_file
+    check(f"05 {tag}: subagent starts with a fresh message list", len(first_sub) == 2 and first_sub[1]["content"] == "List the files.")
+    check(f"05 {tag}: subagent cannot see the parent chat", "SECRET" not in str(first_sub))
+    sub_tools = {t["function"]["name"] for t in model.requests[1]["tools"]}
+    check(f"05 {tag}: explore gets read-only tools", sub_tools == {"bash", "read_file"})
+    check(f"05 {tag}: subagent ran its own loop", model.requests[2]["messages"][-2]["content"].strip() == "a.txt")
+    check(f"05 {tag}: explore could not write", not Path("x.txt").exists())
+    summary = model.requests[3]["messages"][-1]
+    check(f"05 {tag}: parent gets only the summary", summary["role"] == "tool" and summary["content"] == "Summary: one file.")
+    check(f"05 {tag}: parent finishes", answer == "Parent done.")
+
+
+def test_05_subagent_runs_its_own_loop():
+    _subagent_runs_alone("agent")
+    _subagent_runs_alone("subagent")
+
+
+def test_05_tool_counts_and_todo_rule():
+    part1 = load("05-subagents-and-skills", "subagent")
+    part2 = load("05-subagents-and-skills")
+    check("05 subagent.py has 6 tools", len(part1.TOOLS) == 6)
+    check("05 agent.py has 7 tools", len(part2.TOOLS) == 7)
+    try:
+        part2.TODO.update([_todo("A", "in_progress"), _todo("B", "in_progress")])
+        refused = False
+    except ValueError:
+        refused = True
+    check("05 keeps the one in_progress rule", refused)
+
+
+def test_06_micro_compact_keeps_the_last_three_results():
+    agent = load("06-context-compaction")
+    messages = [{"role": "system", "content": "sys"}]
+    for i in range(5):
+        messages.append(reply(calls=[("read_file", {"path": f"f{i}"})]).message)
+        messages[-1]["tool_calls"][0]["id"] = f"id{i}"
+        messages.append({"role": "tool", "tool_call_id": f"id{i}", "content": f"{i}" * 200})
+    agent.micro_compact(messages)
+    results = [m["content"] for m in messages if m["role"] == "tool"]
+    check("06 old results become a note", results[:2] == ["[Previous: used read_file]"] * 2, str(results[:2]))
+    check("06 the last three stay whole", results[2:] == [f"{i}" * 200 for i in (2, 3, 4)])
+
+
+def test_06_auto_compact_swaps_the_chat_for_a_summary():
+    agent = load("06-context-compaction")
+    agent.THRESHOLD = 10
+    history = [{"role": "system", "content": agent.SYSTEM}, {"role": "user", "content": "x" * 400}]
+    with fake_model(reply("SUMMARY OF WORK"), reply("Carried on.")) as model:
+        answer = agent.agent_loop(history)
+    check("06 auto returns the final text", answer == "Carried on.")
+    check("06 the summary call is a plain prompt", "x" * 50 in (model.requests[0]["prompt"] or ""))
+    sent = model.requests[1]["messages"]
+    check("06 the loop sends the summary", "SUMMARY OF WORK" in sent[-1]["content"], str(sent))
+    check("06 the last message sent is from the user", sent[-1]["role"] == "user")
+    check("06 the transcript is on disk", len(list(Path(".transcripts").glob("*.jsonl"))) == 1)
+
+
+def test_06_compact_tool_uses_the_focus():
+    agent = load("06-context-compaction")
+    history = [{"role": "system", "content": agent.SYSTEM}, {"role": "user", "content": "compact now"}]
+    with fake_model(reply(calls=[("compact", {"focus": "the login bug"})]), reply("SHORT"), reply("ok")) as model:
+        answer = agent.agent_loop(history)
+    check("06 manual compact sends the focus", "the login bug" in model.requests[1]["prompt"])
+    check("06 manual compact keeps going", answer == "ok" and len(history) == 3, str(history))
+
+
+def test_07_completing_a_task_clears_the_block():
+    agent = load("07-task-system")
+    calls = [
+        ("task_create", {"subject": "Set up"}),
+        ("task_create", {"subject": "Build", "description": "the page"}),
+        ("task_update", {"task_id": 2, "add_blocked_by": [1]}),
+    ]
+    with fake_model(reply(calls=calls), reply("Planned.")):
+        agent.agent_loop([{"role": "user", "content": "plan"}])
+    first, second = (json.loads(Path(f".tasks/task_{i}.json").read_text()) for i in (1, 2))
+    check("07 the block is saved on both sides", second["blockedBy"] == [1] and first["blocks"] == [2])
+    check("07 the list shows the block", "blocked by: [1]" in agent.TASKS.list_all())
+    with fake_model(reply(calls=[("task_update", {"task_id": 1, "status": "completed"})]), reply("Done.")):
+        agent.agent_loop([{"role": "user", "content": "finish task 1"}])
+    second = json.loads(Path(".tasks/task_2.json").read_text())
+    check("07 completing task 1 frees task 2", second["blockedBy"] == [], str(second))
+    check("07 unknown task is an error", agent.run_tool("task_get", {"task_id": 9}).startswith("Error"))
+
+
+def test_08_background_result_reaches_the_next_model_call():
+    agent = load("08-background-tasks")
+    first = [("background_run", {"command": "echo BG_DONE"})]
+    with fake_model(
+        reply(calls=first), reply(calls=[("bash", {"command": "sleep 0.5"})]), reply("All done.")
+    ) as model:
+        start = time.time()
+        answer = agent.agent_loop([{"role": "user", "content": "go"}])
+    sent = model.requests[2]["messages"]
+    notes = [m["content"] for m in sent if "<background-results>" in str(m.get("content"))]
+    check("08 the loop finished", answer == "All done." and time.time() - start < 2)
+    check("08 the note reached the model", notes and "BG_DONE" in notes[0], str(sent[-3:]))
+    check("08 the queue is empty after", agent.BG.drain_notifications() == [])
+    check("08 check_background shows it done", "[completed]" in agent.BG.check())
+
+
+def _wait_for(condition, seconds=2.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _system_of(request):
+    return request["messages"][0]["content"] if request["messages"] else ""
+
+
+def test_09_message_bus_send_read_broadcast():
+    team = load("09-agent-teams")
+    bus = team.BUS
+    check("09 send says it sent", bus.send("lead", "alice", "hi") == "Sent message to alice")
+    check("09 unknown type is refused", bus.send("lead", "alice", "x", "shout").startswith("Error"))
+    inbox = bus.read_inbox("alice")
+    check("09 read gives the message", len(inbox) == 1 and inbox[0]["content"] == "hi" and inbox[0]["from"] == "lead")
+    check("09 read clears the inbox", bus.read_inbox("alice") == [])
+    check("09 empty inbox reads as empty", bus.read_inbox("nobody") == [])
+    result = bus.broadcast("lead", "standup", ["lead", "alice", "bob"])
+    check("09 broadcast skips the sender", result == "Broadcast to 2 teammates", result)
+    check("09 broadcast reaches each teammate", bus.read_inbox("bob")[0]["type"] == "broadcast")
+    check("09 broadcast never reaches the sender", bus.read_inbox("lead") == [])
+
+
+def test_09_teammate_works_and_finishes():
+    team = load("09-agent-teams")
+
+    def model(request):
+        if "You are 'alice'" not in _system_of(request):
+            return reply("Lead done.")
+        if request["messages"][-1]["role"] == "tool":
+            return reply("Finished.")
+        return reply(calls=[
+            ("write_file", {"path": "hello.txt", "content": "READY"}),
+            ("send_message", {"to": "lead", "content": "hello.txt is done"}),
+        ])
+
+    with fake_model(model, model, model):
+        check("09 spawn starts alice", team.TEAM.spawn("alice", "coder", "write hello.txt").startswith("Spawned"))
+        check("09 a working teammate cannot be spawned twice", team.TEAM.spawn("alice", "coder", "again").startswith("Error"))
+        team.TEAM.threads["alice"].join(2)
+    check("09 teammate thread finished", not team.TEAM.threads["alice"].is_alive())
+    check("09 teammate wrote the file", Path("hello.txt").read_text() == "READY")
+    check("09 teammate is idle after", "alice (coder): idle" in team.TEAM.list_all(), team.TEAM.list_all())
+    inbox = team.BUS.read_inbox("lead")
+    check("09 lead got the message", inbox and inbox[0]["from"] == "alice", str(inbox))
+    config = json.loads((Path(".team") / "config.json").read_text())
+    check("09 config.json keeps the team", config["members"][0]["name"] == "alice")
+
+
+def test_09_teammate_stops_at_step_limit():
+    team = load("09-agent-teams")
+    team.MAX_STEPS = 3
+    with fake_model(*[reply(calls=[("read_inbox", {})]) for _ in range(10)]) as model:
+        team.TEAM.spawn("bob", "looper", "never stop")
+        team.TEAM.threads["bob"].join(2)
+    check("09 step limit ends a teammate that never stops", not team.TEAM.threads["bob"].is_alive())
+    check("09 step limit counts model calls", len(model.requests) == 3, str(len(model.requests)))
+
+
+def test_09_lead_sees_its_inbox():
+    team = load("09-agent-teams")
+    team.BUS.send("alice", "lead", "all done")
+    history = [{"role": "system", "content": team.SYSTEM}, {"role": "user", "content": "status?"}]
+    with fake_model(reply("Alice is done.")) as model:
+        answer = team.agent_loop(history)
+    check("09 lead answers", answer == "Alice is done.")
+    last = model.requests[0]["messages"][-1]
+    check("09 inbox goes in as a user message", last["role"] == "user" and "all done" in last["content"])
+
+
+def test_10_shutdown_request_and_response():
+    team = load("10-team-protocols")
+    started = threading.Event()
+    request_sent = threading.Event()
+
+    def model(request):
+        last = request["messages"][-1]
+        if last["role"] == "user" and "shutdown_request" in last["content"]:
+            request_id = json.loads(last["content"])["request_id"]
+            return reply(calls=[("shutdown_response", {"request_id": request_id, "approve": True, "reason": "ok"})])
+        started.set()
+        request_sent.wait(2)
+        return reply(calls=[("bash", {"command": "echo working"})])
+
+    with fake_model(*[model] * 5):
+        check("10 idle teammate is not asked", "not running" in team.handle_shutdown_request("ghost"))
+        team.TEAM.spawn("bob", "coder", "keep working")
+        started.wait(2)
+        sent = team.handle_shutdown_request("bob")
+        request_id = sent.split()[2]
+        check("10 request starts pending", team.shutdown_requests[request_id]["status"] == "pending", sent)
+        request_sent.set()
+        team.TEAM.threads["bob"].join(2)
+    check("10 teammate stopped after approving", not team.TEAM.threads["bob"].is_alive())
+    check("10 tracker says approved", team.shutdown_requests[request_id]["status"] == "approved")
+    check("10 teammate status is shutdown", team.TEAM.status_of("bob") == "shutdown")
+    answers = team.BUS.read_inbox("lead")
+    check("10 lead got a matching response",
+          any(m["type"] == "shutdown_response" and m["request_id"] == request_id for m in answers), str(answers))
+    check("10 lead can check the status", "approved" in team._check_shutdown_status(request_id))
+    check("10 unknown id is reported", "unknown" in team._check_shutdown_status("nope"))
+
+
+def test_10_shutdown_can_be_rejected():
+    team = load("10-team-protocols")
+    team.TEAM.config["members"].append({"name": "carol", "role": "coder", "status": "working"})
+    request_id = team.handle_shutdown_request("carol").split()[2]
+    check("10 wrong teammate cannot answer", team.answer_shutdown("dave", request_id, True, "").startswith("Error"))
+    check("10 reject keeps working", team.answer_shutdown("carol", request_id, False, "busy") == "Shutdown rejected.")
+    check("10 tracker says rejected", team.shutdown_requests[request_id]["status"] == "rejected")
+
+
+def _plan_flow(approve: bool):
+    team = load("10-team-protocols")
+
+    def model(request):
+        last = request["messages"][-1]
+        if last["role"] == "tool":
+            return reply("Done.")
+        return reply(calls=[("plan_approval", {"plan": "write app.py"})])
+
+    with fake_model(model, model):
+        team.TEAM.spawn("alice", "coder", "plan first")
+        check("10 plan arrives", _wait_for(lambda: team.plan_requests), "no plan request")
+        request_id = next(iter(team.plan_requests))
+        check("10 plan starts pending", team.plan_requests[request_id]["status"] == "pending")
+        sent = team.BUS.read_inbox("lead")
+        check("10 lead got the plan with its id",
+              sent and sent[0]["type"] == "plan_approval_request" and sent[0]["request_id"] == request_id, str(sent))
+        team.BUS.send("lead", "alice", "unrelated note")
+        check("10 unknown plan id is refused", team.handle_plan_review("nope", True, "").startswith("Error"))
+        team.handle_plan_review(request_id, approve, "looks fine" if approve else "too big")
+        team.TEAM.threads["alice"].join(2)
+    check("10 teammate finished after the answer", not team.TEAM.threads["alice"].is_alive())
+    return team, request_id
+
+
+def test_10_plan_approved():
+    team, request_id = _plan_flow(approve=True)
+    check("10 tracker says approved", team.plan_requests[request_id]["status"] == "approved")
+
+
+def test_10_plan_rejected_and_answer_matched():
+    team, request_id = _plan_flow(approve=False)
+    check("10 tracker says rejected", team.plan_requests[request_id]["status"] == "rejected")
+    check("10 teammate goes idle after the answer", team.TEAM.status_of("alice") == "idle")
+
+
+def test_10_plan_tool_result_matches_request_id():
+    team = load("10-team-protocols")
+    results = []
+
+    def model(request):
+        last = request["messages"][-1]
+        if last["role"] == "tool":
+            results.append(json.loads(last["content"]))
+            return reply("Done.")
+        return reply(calls=[("plan_approval", {"plan": "step one"})])
+
+    with fake_model(model, model):
+        team.TEAM.spawn("alice", "coder", "plan first")
+        _wait_for(lambda: team.plan_requests)
+        request_id = next(iter(team.plan_requests))
+        team.BUS.send("lead", "alice", "side note")
+        team.BUS.send("lead", "alice", "old", "plan_approval_response", {"request_id": "other", "approve": True})
+        team.handle_plan_review(request_id, True, "go")
+        team.TEAM.threads["alice"].join(2)
+    result = results[0] if results else {}
+    check("10 teammate got the answer with its own id", result.get("answer", {}).get("request_id") == request_id, str(result))
+    check("10 answer says approved", result.get("answer", {}).get("approve") is True)
+    check("10 other messages are kept", len(result.get("other_messages", [])) == 2, str(result))
+
+
+def _task(task_id, **fields):
+    task = {"id": task_id, "subject": f"task {task_id}", "description": "", "status": "pending",
+            "owner": "", "blockedBy": []}
+    task.update(fields)
+    Path(".tasks").mkdir(exist_ok=True)
+    Path(f".tasks/task_{task_id}.json").write_text(json.dumps(task))
+
+
+def test_11_scan_finds_only_open_tasks():
+    agent = load("11-autonomous-agents")
+    _task(1)
+    _task(2, owner="bob")
+    _task(3, blockedBy=[1])
+    _task(4, status="completed")
+    found = [t["id"] for t in agent.scan_unclaimed_tasks()]
+    check("11 scan returns only pending, unowned, unblocked tasks", found == [1], str(found))
+
+
+def test_11_claim_is_first_come():
+    agent = load("11-autonomous-agents")
+    _task(1)
+    first = agent.claim_task(1, "alice")
+    second = agent.claim_task(1, "bob")
+    saved = json.loads(Path(".tasks/task_1.json").read_text())
+    check("11 first claim wins", first.startswith("Claimed"), first)
+    check("11 second claim is refused", second.startswith("Error"), second)
+    check("11 task keeps its first owner", saved["owner"] == "alice" and saved["status"] == "in_progress")
+    check("11 claiming a missing task fails", agent.claim_task(9, "alice").startswith("Error"))
+
+
+def test_11_identity_block():
+    agent = load("11-autonomous-agents")
+    block = agent.make_identity_block("alice", "coder", "red")
+    check("11 identity block is a user message", block["role"] == "user")
+    check("11 identity block names the teammate", "'alice'" in block["content"] and "coder" in block["content"]
+          and "red" in block["content"])
+
+
+def test_11_teammate_goes_idle_claims_work_then_stops():
+    agent = load("11-autonomous-agents")
+    agent.POLL_INTERVAL = 0.05
+    agent.IDLE_TIMEOUT = 0.3
+    _task(1, subject="write the notes")
+
+    with fake_model(
+        reply(calls=[("idle", {})]),
+        reply(calls=[("write_file", {"path": "notes.txt", "content": "READY"})]),
+        reply("Task done."),
+    ) as model:
+        print(agent.TEAM.spawn("alice", "coder", "Wait for work."))
+        agent.TEAM.threads["alice"].join(timeout=5)
+        alive = agent.TEAM.threads["alice"].is_alive()
+
+    saved = json.loads(Path(".tasks/task_1.json").read_text())
+    sent = model.requests[1]["messages"]
+    check("11 teammate thread finished on its own", not alive)
+    check("11 teammate claimed the task", saved["owner"] == "alice", str(saved))
+    check("11 auto-claim prompt went to the model", "<auto-claimed>" in sent[-1]["content"])
+    check("11 identity was put back in a short chat", "<identity>" in sent[1]["content"])
+    check("11 the chat never ends on an assistant message", all(r["messages"][-1]["role"] != "assistant"
+                                                                 for r in model.requests))
+    check("11 teammate did the work", Path("notes.txt").read_text() == "READY")
+    check("11 teammate ends as shutdown", "alice (coder): shutdown" in agent.TEAM.list_all())
+
+
+def test_11_shutdown_request_stops_an_idle_teammate():
+    agent = load("11-autonomous-agents")
+    agent.POLL_INTERVAL = 0.05
+    agent.IDLE_TIMEOUT = 5
+    with fake_model(reply(calls=[("idle", {})])):
+        agent.TEAM.spawn("bob", "tester", "Wait.")
+        agent.handle_shutdown_request("bob")
+        agent.TEAM.threads["bob"].join(timeout=3)
+        check("11 teammate stops on a shutdown request", not agent.TEAM.threads["bob"].is_alive())
+
+
+def test_11_lead_loop_runs_tools_and_reads_inbox():
+    agent = load("11-autonomous-agents")
+    agent.BUS.send("alice", "lead", "all done")
+    with fake_model(reply(calls=[("claim_task", {"task_id": 5})]), reply("Ok.")) as model:
+        answer = agent.agent_loop([{"role": "user", "content": "hi"}])
+    check("11 lead returns the final text", answer == "Ok.")
+    check("11 lead saw its inbox", "all done" in model.requests[0]["messages"][-1]["content"])
+    check("11 lead got a tool error back, not a crash", "Error" in model.requests[1]["messages"][-1]["content"])
+    check("11 lead has 14 tools", len(agent.TOOLS) == 14)
+
+
+def _git_repo():
+    subprocess.run(["git", "init", "-q"], check=True)
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty",
+                    "-m", "start"], check=True)
+
+
+def test_12_worktree_for_a_task():
+    _git_repo()
+    agent = load("12-worktree-isolation")
+    check("12 sees a usable git repo", agent.WORKTREES.git_problem() == "")
+    check("12 has 16 tools", len(agent.TOOLS) == 16)
+    with fake_model(
+        reply(calls=[("task_create", {"subject": "add hello"})]),
+        reply(calls=[("worktree_create", {"name": "hello", "task_id": 1})]),
+        reply(calls=[("worktree_run", {"name": "hello", "command": "echo hi > hello.txt && pwd"})]),
+        reply("Made it."),
+    ) as model:
+        answer = agent.agent_loop([{"role": "user", "content": "add hello"}])
+    task = json.loads(Path(".tasks/task_1.json").read_text())
+    index = json.loads(Path(".worktrees/index.json").read_text())
+    run_output = model.requests[3]["messages"][-1]["content"]
+    check("12 loop returns the final text", answer == "Made it.")
+    check("12 task is bound to the worktree", task["worktree"] == "hello" and task["status"] == "in_progress")
+    check("12 index lists the worktree", index["worktrees"][0]["name"] == "hello")
+    check("12 command ran inside the worktree", run_output.endswith(".worktrees/hello"), run_output)
+    check("12 file is in the worktree only", Path(".worktrees/hello/hello.txt").exists()
+          and not Path("hello.txt").exists())
+
+
+def test_12_remove_completes_the_task():
+    _git_repo()
+    agent = load("12-worktree-isolation")
+    agent.TASKS.create("tidy up")
+    agent.WORKTREES.create("tidy", task_id=1)
+    agent.WORKTREES.run("tidy", "touch scratch.txt")
+    try:
+        agent.WORKTREES.remove("tidy")
+        refused = False
+    except RuntimeError:
+        refused = True
+    check("12 remove refuses a dirty worktree without force", refused)
+    print(agent.WORKTREES.remove("tidy", force=True, complete_task=True))
+    task = json.loads(agent.TASKS.get(1))
+    events = [e["event"] for e in json.loads(agent.EVENTS.list_recent())]
+    check("12 worktree folder is gone", not Path(".worktrees/tidy").exists())
+    check("12 task is completed and unbound", task["status"] == "completed" and task["worktree"] == "")
+    check("12 index marks it removed", "[removed] tidy" in agent.WORKTREES.list_all())
+    check("12 events tell the story", events == [
+        "worktree.create.before", "worktree.create.after", "worktree.remove.before", "worktree.remove.failed",
+        "worktree.remove.before", "task.completed", "worktree.remove.after",
+    ], str(events))
+
+
+def test_12_keep_and_event_limit():
+    _git_repo()
+    agent = load("12-worktree-isolation")
+    agent.WORKTREES.create("spare")
+    kept = json.loads(agent.WORKTREES.keep("spare"))
+    check("12 keep marks the worktree kept", kept["status"] == "kept")
+    check("12 event limit works", len(json.loads(agent.EVENTS.list_recent(1))) == 1)
+
+
+def test_12_validate_name():
+    agent = load("12-worktree-isolation")
+    for good in ["auth-fix", "v1.2_test"]:
+        agent.WORKTREES._validate_name(good)
+    for bad in ["", "../escape", "a/b", "..", "x" * 41, "has space"]:
+        try:
+            agent.WORKTREES._validate_name(bad)
+            refused = False
+        except ValueError:
+            refused = True
+        check(f"12 refuses the name {bad!r}", refused)
+
+
+def test_12_clear_message_outside_git():
+    agent = load("12-worktree-isolation")
+    problem = agent.WORKTREES.git_problem()
+    check("12 explains that git is needed", "needs a git repo" in problem, problem)
+    root = Path(agent.__file__).resolve().parents[1]
+    done = subprocess.run([sys.executable, str(root / "12-worktree-isolation" / "agent.py")],
+                          capture_output=True, text=True, input="")
+    check("12 exits with the message, not a traceback", done.returncode == 1 and "needs a git repo" in done.stderr
+          and "Traceback" not in done.stderr, done.stderr)
+
+
+def test_12_clear_message_without_a_commit():
+    subprocess.run(["git", "init", "-q"], check=True)
+    agent = load("12-worktree-isolation")
+    check("12 asks for a first commit", "no commit yet" in agent.WORKTREES.git_problem())
+
+
+SKILLS = ROOT / "skills"
+BUILDER = "skills/agent-builder"
+
+
+def test_05_sample_skills_have_one_line_frontmatter():
+    for skill_md in sorted(SKILLS.glob("*/SKILL.md")):
+        found = re.match(r"^---\s*\n(.*?)\n---\s*\n(.*)$", skill_md.read_text(), re.DOTALL)
+        check(f"{skill_md.parent.name} has frontmatter", bool(found))
+        if not found:
+            continue
+        fields = dict(line.split(":", 1) for line in found.group(1).splitlines() if ":" in line)
+        fields = {k.strip(): v.strip() for k, v in fields.items()}
+        check(f"{skill_md.parent.name} name matches its folder", fields.get("name") == skill_md.parent.name)
+        description = fields.get("description", "")
+        check(f"{skill_md.parent.name} description is one line of text", len(description) > 20, description)
+
+
+def test_05_sample_minimal_agent_loop_runs_tools():
+    agent = load(f"{BUILDER}/references", "minimal-agent")
+    with contextlib.redirect_stdout(io.StringIO()), fake_model(
+        reply(calls=[("write_file", {"path": "out/hi.txt", "content": "READY"})]),
+        reply(calls=[("read_file", {"path": "out/hi.txt"})]),
+        reply("Wrote out/hi.txt."),
+    ) as model:
+        answer = agent.agent("make hi.txt", [])
+    check("minimal agent wrote the file", Path("out/hi.txt").read_text() == "READY")
+    check("minimal agent returns the last text", answer == "Wrote out/hi.txt.", answer)
+    check("minimal agent called the model three times", len(model.requests) == 3)
+    last = model.requests[-1]["messages"]
+    check("tool result goes back to the model", last[-1] == {"role": "tool", "tool_call_id": "call_0", "content": "READY"})
+
+
+def test_05_sample_subagent_has_fresh_history_and_fewer_tools():
+    tools = load(f"{BUILDER}/references", "tool-templates")
+    sub = load(f"{BUILDER}/references", "subagent-pattern")
+    Path("a.txt").write_text("alpha")
+    with contextlib.redirect_stdout(io.StringIO()), fake_model(
+        reply(calls=[("read_file", {"path": "a.txt"})]), reply("a.txt says alpha")
+    ) as model:
+        answer = sub.run_task("look", "What is in a.txt?", "explore", Path.cwd(), tools.TOOLS, tools.execute_tool)
+    first = model.requests[0]
+    names = [t["function"]["name"] for t in first["tools"]]
+    check("subagent returns its final text", answer == "a.txt says alpha", answer)
+    check("subagent starts with only the prompt", first["messages"] == [{"role": "user", "content": "What is in a.txt?"}])
+    check("explore subagent gets read-only tools", names == ["bash", "read_file"], str(names))
+    check("Task tool lists the agent types", "explore" in sub.TASK_TOOL["function"]["description"])
+
+
+def test_05_sample_tool_templates_stay_in_the_folder():
+    tools = load(f"{BUILDER}/references", "tool-templates")
+    check("write works", tools.execute_tool("write_file", {"path": "x.txt", "content": "one two"}).startswith("Wrote"))
+    tools.execute_tool("edit_file", {"path": "x.txt", "old_text": "two", "new_text": "three"})
+    check("edit works", Path("x.txt").read_text() == "one three")
+    check("missing text is an error", "not found" in tools.run_edit_file("x.txt", "zzz", "y"))
+    check("escape is refused", tools.run_read_file("../../etc/passwd").startswith("Error"))
+
+
+def test_05_sample_init_agent_makes_a_working_project():
+    init = load(f"{BUILDER}/scripts", "init_agent")
+    for level in (0, 1):
+        with contextlib.redirect_stdout(io.StringIO()):
+            folder = init.create_agent(f"bot{level}", level, Path.cwd())
+        made = folder / "agent.py"
+        py_compile.compile(str(made), doraise=True)
+        text = made.read_text()
+        check(f"level {level} has llm.py beside it", (folder / "llm.py").exists())
+        check(f"level {level} uses llm.chat and names no model", "llm.chat(" in text and "claude" not in text.lower())
+        check(f"level {level} reads no settings", "getenv" not in text and "environ" not in text)
+    spec = importlib.util.spec_from_file_location("made_bot1", folder / "agent.py")
+    bot = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bot)
+    check("made agent imports the same llm", bot.llm is sys.modules["llm"])
+    with contextlib.redirect_stdout(io.StringIO()), fake_model(
+        reply(calls=[("write_file", {"path": "done.txt", "content": "READY"})]), reply("Done.")
+    ):
+        answer = bot.agent_loop([{"role": "user", "content": "make done.txt"}])
+    check("made agent runs the loop", Path("done.txt").read_text() == "READY" and answer == "Done.")
+
+
+def run_all() -> int:
+    tests = [(name, f) for name, f in globals().items() if name.startswith("test_") and callable(f)]
+    home = Path.cwd()
+    for name, test in tests:
+        print(name)
+        with tempfile.TemporaryDirectory() as folder:
+            os.chdir(folder)
+            try:
+                test()
+            except Exception:
+                check(f"{name} ran", False, traceback.format_exc(limit=3))
+            finally:
+                os.chdir(home)
+    print(f"tests: {len(failures)} failed" if failures else "tests: all passed")
+    for failure in failures:
+        print("  " + failure)
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(run_all())

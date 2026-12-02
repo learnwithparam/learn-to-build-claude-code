@@ -1,60 +1,60 @@
-# 04 Exercises — Structured Planning
+# 04 exercises: structured planning
 
-## Exercise 1: Add a Priority Field
+## Exercise 1: add a priority
+Goal: let each item say how much it matters.
 
-**Goal**: Extend the TodoManager with task priorities.
+1. Add a `priority` field to `TODO_ITEM` in `agent.py`. Allow `high`, `medium` or `low`.
+2. In `TodoManager.update`, check that the value is one of the three.
+3. In `TodoManager.render`, show it at the start of each line.
 
-1. Add a `priority` field to the TodoWrite schema: `"high" | "medium" | "low"`
-2. Update `TodoManager.update()` to validate it
-3. Update `TodoManager.render()` to show priorities:
-   ```
-   [>] 🔴 Fix critical auth bug     <- Fixing auth...
-   [ ] 🟡 Add tests
-   [ ] 🟢 Update docs
-   ```
-4. Update the system prompt to tell the model about priorities
-5. Test: ask the agent to do multiple tasks and observe priority ordering
+```text
+[>] (high) Fix the login bug <- Fixing the login bug
+[ ] (medium) Add tests
+[ ] (low) Update the docs
+```
 
-**Checkpoint**: The agent should assign and display priorities, and tend to work on high-priority tasks first.
+4. Tell the model about priorities in `SYSTEM`.
+5. Give the agent a task with a few parts and watch the order it picks.
 
----
+Check: the agent sets a priority on each item and starts with a high one.
 
-## Exercise 2: Implement Undo
+## Exercise 2: undo the last change
+Goal: let the agent go back after a bad update.
 
-**Goal**: Add the ability to undo the last todo update.
+1. In `TodoManager.update`, save the old list before you keep the new one.
 
-1. Store the previous state in `TodoManager`:
-   ```python
-   def update(self, items):
-       self.previous = self.items.copy()
-       # ... validation ...
-   
-   def undo(self):
-       if self.previous:
-           self.items = self.previous
-           self.previous = None
-           return self.render()
-       return "Nothing to undo"
-   ```
-2. Add a `TodoUndo` tool (or add an `undo` parameter to `TodoWrite`)
-3. Test: update todos, then call undo
+```python
+def update(self, items):
+    ...
+    self.previous = self.items
+    self.items = checked
+    return self.render()
 
-**Checkpoint**: The agent should be able to recover from a bad todo update.
+def undo(self):
+    if not getattr(self, "previous", None):
+        return "Nothing to undo."
+    self.items, self.previous = self.previous, None
+    return self.render()
+```
 
----
+2. Add a `TodoUndo` tool to `TOOLS` and `TOOL_HANDLERS`.
+3. Ask the agent to make a list, change it, then undo the change.
 
-## Exercise 3: Add Time Tracking
+Check: the list on screen goes back to the one before.
 
-**Goal**: Track how long the agent spends on each task.
+## Exercise 3: time each step
+Goal: see how long the agent spends on each item.
 
-1. Add a `started_at` timestamp when status changes to `in_progress`
-2. Add `elapsed` time in the rendered output:
-   ```
-   [x] Fix auth (2.3s)
-   [>] Add tests (1.5s elapsed) <- Writing test cases...
-   [ ] Update docs
-   ```
-3. Show total elapsed time at the bottom
-4. Store timing data even after completion
+1. When an item moves to `in_progress`, save the time with `time.time()`.
+2. When it moves to `completed`, save how many seconds it took.
+3. Show the time in `render`.
 
-**Checkpoint**: You should see realistic timing data showing how long the model spent on each task — useful for understanding agent behavior and optimizing prompts.
+```text
+[x] Fix the login code (2.3s)
+[>] Add tests (1.5s so far) <- Adding tests
+[ ] Update the docs
+```
+
+4. Show the total time at the bottom.
+
+Check: the times you see match how long each step took on screen.

@@ -1,55 +1,57 @@
-# 11 Exercises — Autonomous Agents
+# 11 exercises: autonomous agents
 
-## Exercise 1: Watch Auto-Claiming
+## Exercise 1: watch a teammate claim work
+Goal: see a teammate find a task with no one telling it to.
 
-**Goal**: See a teammate find and claim work autonomously.
+1. Run `make 11-autonomous-agents`.
+2. Ask for tasks first.
 
-1. Run the agent: `make 11-autonomous-agents`
-2. First, create some tasks on the board:
-   ```
-   >> create three tasks: "Write README", "Add tests", "Setup CI"
-   ```
-3. Then spawn a teammate: `>> spawn alice as a coder to work on available tasks`
-4. Watch alice auto-claim a task from the board
-5. Use `/tasks` to see which tasks are claimed and by whom
+```text
+11 >> make three tasks on the board: write README, add tests, set up CI
+```
 
-**Checkpoint**: Alice finds and claims pending tasks without being explicitly told.
+3. Then start a teammate.
 
----
+```text
+11 >> spawn alice as a coder. Tell her to go idle and wait for work.
+```
 
-## Exercise 2: Observe the IDLE Phase
+4. Watch for `[alice] auto-claimed task #...` lines.
+5. Type `/tasks` to see which tasks alice owns.
 
-**Goal**: See the idle polling cycle.
+Check: alice took tasks from the board on her own.
 
-1. Spawn a teammate with a simple task that finishes quickly
-2. Watch the teammate enter the IDLE phase (status changes to "idle" in `/team`)
-3. Create a new task while the teammate is idle
-4. Watch the teammate auto-claim the new task and resume WORK
+## Exercise 2: see the IDLE phase
+Goal: watch the WORK, IDLE, WORK cycle.
 
-**Checkpoint**: The WORK → IDLE → WORK cycle happens automatically.
+1. Spawn a teammate with a small job that ends fast.
+2. Type `/team` until its status says `idle`.
+3. Ask the lead to add a new task to the board.
+4. Within a few seconds, the teammate claims it. Type `/team` again.
+5. Now wait a full minute with no new task. Type `/team` once more.
 
----
+Check: the status went working, idle, working, then shutdown.
 
-## Exercise 3: Test Identity Re-Injection
+## Exercise 3: test the identity block
+Goal: see that a teammate keeps its name after its chat is cut short.
 
-**Goal**: Verify identity survives context compression.
+1. In `_idle`, find the `len(messages) <= 4` check.
+2. Before it, cut the chat down to the system prompt and one summary line, like this.
 
-1. Spawn a teammate and let it work on several tasks
-2. After the teammate has accumulated many messages, manually compress its context (modify the code to reset `messages` to a short summary)
-3. Verify that the identity block is re-injected
-4. The teammate should continue working with its correct name and role
+```python
+messages[1:] = [{"role": "user", "content": "Summary: you did some tasks."}]
+```
 
-**Checkpoint**: Even after losing conversation history, the teammate remembers who it is.
+3. Run Exercise 1 again. Ask alice in a message what her name and role are.
 
----
+Check: alice still knows who she is, because the `<identity>` block came back.
 
-## Exercise 4: Add Task Priority to Auto-Claim
+## Exercise 4: claim the most important task first
+Goal: make auto-claim smarter.
 
-**Goal**: Make auto-claiming smarter.
+1. Add a `priority` field to tasks, from 1 to 5.
+2. Change `scan_unclaimed_tasks()` so the highest priority comes first.
+3. Print `[alice] auto-claimed task #3 (priority: 5)` when a task is claimed.
+4. Make tasks with mixed priorities and spawn a teammate.
 
-1. Add a `priority` field to tasks (1-5)
-2. Modify `scan_unclaimed_tasks()` to return highest-priority tasks first
-3. Test with mixed-priority tasks and verify teammates claim the important ones first
-4. Add a log line: `"[alice] auto-claimed task #3 (priority: 5)"`
-
-**Checkpoint**: Teammates prioritize important work when multiple tasks are available.
+Check: the teammate takes the important tasks first.

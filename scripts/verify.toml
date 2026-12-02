@@ -1,0 +1,184 @@
+# The paid proof runs each module once, in a fresh temp folder, with one task.
+# Each run passes when the agent exits cleanly and the file it made holds READY.
+
+[[run]]
+name = "01-agent-loop"
+command = [
+  "sh",
+  "-c",
+  "r=$PWD; d=$(mktemp -d); cd \"$d\" && python \"$r/$0\" \"$1\" && cat \"$2\"; s=$?; rm -rf \"$d\"; exit $s",
+  "01-agent-loop/agent.py",
+  "Use bash to create done.txt that says READY.",
+  "done.txt",
+]
+stdin = ""
+expect = "READY"
+timeout = 300
+
+[[run]]
+name = "02-bash-agent"
+command = [
+  "sh",
+  "-c",
+  "r=$PWD; d=$(mktemp -d); cd \"$d\" && python \"$r/$0\" \"$1\" && cat \"$2\"; s=$?; rm -rf \"$d\"; exit $s",
+  "02-bash-agent/agent.py",
+  "Use a subagent to create done.txt that says READY, then check the file exists.",
+  "done.txt",
+]
+stdin = ""
+expect = "READY"
+timeout = 300
+
+[[run]]
+name = "03-tool-design"
+command = [
+  "sh",
+  "-c",
+  "r=$PWD; d=$(mktemp -d); cd \"$d\" && AGENT_AUTO_APPROVE=1 python \"$r/$0\" \"$1\" && cat \"$2\"; s=$?; rm -rf \"$d\"; exit $s",
+  "03-tool-design/agent.py",
+  "Use write_file to create draft.txt that says READY, then use bash to run: mv draft.txt done.txt",
+  "done.txt",
+]
+stdin = ""
+expect = "READY"
+timeout = 300
+
+[[run]]
+name = "04-structured-planning"
+command = [
+  "sh",
+  "-c",
+  "r=$PWD; d=$(mktemp -d); cd \"$d\" && python \"$r/$0\" \"$1\" && cat \"$2\"; s=$?; rm -rf \"$d\"; exit $s",
+  "04-structured-planning/agent.py",
+  "First use TodoWrite to make a two-item plan. Then use write_file to create done.txt that says READY, and mark both items completed.",
+  "done.txt",
+]
+stdin = ""
+expect = "READY"
+timeout = 300
+
+[[run]]
+name = "05-subagents-and-skills"
+command = [
+  "sh",
+  "-c",
+  "r=$PWD; d=$(mktemp -d); cd \"$d\" && python \"$r/$0\" \"$1\" && cat \"$2\"; s=$?; rm -rf \"$d\"; exit $s",
+  "05-subagents-and-skills/agent.py",
+  "Load the code-review skill with the Skill tool. Then use the Task tool with a code subagent to create done.txt that says READY with write_file.",
+  "done.txt",
+]
+stdin = ""
+expect = "READY"
+timeout = 300
+
+[[run]]
+name = "05-subagent"
+command = [
+  "sh",
+  "-c",
+  "r=$PWD; d=$(mktemp -d); cd \"$d\" && python \"$r/$0\" \"$1\" && cat \"$2\"; s=$?; rm -rf \"$d\"; exit $s",
+  "05-subagents-and-skills/subagent.py",
+  "Use the Task tool with a code subagent to create done.txt that says READY with write_file.",
+  "done.txt",
+]
+stdin = ""
+expect = "READY"
+timeout = 300
+
+[[run]]
+name = "06-context-compaction"
+command = [
+  "sh",
+  "-c",
+  "r=$PWD; d=$(mktemp -d); cd \"$d\" && python \"$r/$0\" \"$1\" && cat \"$2\"; s=$?; rm -rf \"$d\"; exit $s",
+  "06-context-compaction/agent.py",
+  "Use the compact tool once, then use write_file to create done.txt that says READY.",
+  "done.txt",
+]
+stdin = ""
+expect = "READY"
+timeout = 300
+
+[[run]]
+name = "07-task-system"
+command = [
+  "sh",
+  "-c",
+  "r=$PWD; d=$(mktemp -d); cd \"$d\" && python \"$r/$0\" \"$1\" && cat \"$2\"; s=$?; rm -rf \"$d\"; exit $s",
+  "07-task-system/agent.py",
+  "Use task_create to make a task named \"write done.txt\", then use write_file to create done.txt that says READY, then mark the task completed.",
+  "done.txt",
+]
+stdin = ""
+expect = "READY"
+timeout = 300
+
+[[run]]
+name = "08-background-tasks"
+command = [
+  "sh",
+  "-c",
+  "r=$PWD; d=$(mktemp -d); cd \"$d\" && python \"$r/$0\" \"$1\" && cat \"$2\"; s=$?; rm -rf \"$d\"; exit $s",
+  "08-background-tasks/agent.py",
+  "Use background_run to run: echo READY > done.txt  Then use check_background until it is completed.",
+  "done.txt",
+]
+stdin = ""
+expect = "READY"
+timeout = 300
+
+[[run]]
+name = "09-agent-teams"
+command = [
+  "sh",
+  "-c",
+  "r=$PWD; d=$(mktemp -d); cd \"$d\" && python \"$r/$0\" \"$1\" && cat \"$2\"; s=$?; rm -rf \"$d\"; exit $s",
+  "09-agent-teams/agent.py",
+  "Use spawn_teammate to start a teammate named alice. Her task: use write_file to create done.txt that says READY, then tell the lead.",
+  "done.txt",
+]
+stdin = ""
+expect = "READY"
+timeout = 600
+
+[[run]]
+name = "10-team-protocols"
+command = [
+  "sh",
+  "-c",
+  "r=$PWD; d=$(mktemp -d); cd \"$d\" && python \"$r/$0\" \"$1\" && cat \"$2\"; s=$?; rm -rf \"$d\"; exit $s",
+  "10-team-protocols/agent.py",
+  "Use spawn_teammate to start a teammate named alice. Her task: use write_file to create done.txt that says READY, then tell the lead.",
+  "done.txt",
+]
+stdin = ""
+expect = "READY"
+timeout = 600
+
+[[run]]
+name = "11-autonomous-agents"
+command = [
+  "sh",
+  "-c",
+  "r=$PWD; d=$(mktemp -d); cd \"$d\" && python \"$r/$0\" \"$1\" && cat \"$2\"; s=$?; rm -rf \"$d\"; exit $s",
+  "11-autonomous-agents/agent.py",
+  "Use write_file to create .tasks/task_1.json with {\"id\": 1, \"subject\": \"say ready\", \"status\": \"pending\", \"owner\": \"\", \"blockedBy\": []}, then use claim_task to claim task 1, then use write_file to create done.txt that says READY.",
+  "done.txt",
+]
+stdin = ""
+expect = "READY"
+timeout = 600
+
+[[run]]
+name = "12-worktree-isolation"
+command = [
+  "sh",
+  "-c",
+  "r=$PWD; d=$(mktemp -d); cd \"$d\" && git init -q && git -c user.email=verify@example.com -c user.name=verify commit -q --allow-empty -m start && python \"$r/$0\" \"$1\" && cat \"$2\"; s=$?; rm -rf \"$d\"; exit $s",
+  "12-worktree-isolation/agent.py",
+  "Use task_create to make a task, then worktree_create with name lane and that task_id, then use worktree_run in lane to run: echo READY > done.txt",
+  ".worktrees/lane/done.txt",
+]
+stdin = ""
+expect = "READY"
+timeout = 600

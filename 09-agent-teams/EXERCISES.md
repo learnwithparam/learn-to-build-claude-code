@@ -1,57 +1,45 @@
-# 09 Exercises — Agent Teams
+# 09 exercises: agent teams
 
-## Exercise 1: Spawn a Two-Person Team
+## Exercise 1: spawn a team of two
+Goal: see two teammates work at once.
 
-**Goal**: See team communication in action.
+1. Run `make 09-agent-teams`.
+2. Ask the lead for a team.
 
-1. Run the agent: `make 09-agent-teams`
-2. Ask the lead to spawn two teammates:
-   ```
-   >> spawn alice as a coder to create a hello.py file, and bob as a reviewer to check alice's work
-   ```
-3. Use `/team` to check teammate status
-4. Use `/inbox` to see messages sent to the lead
-5. Observe how teammates work independently in their threads
+```text
+>> spawn alice as a coder to write hello.py, and bob as a reviewer to check her work
+```
 
-**Checkpoint**: Two teammates work in parallel, communicating through JSONL inboxes.
+3. Type `/team` a few times and watch the status of each teammate.
+4. Type `/inbox` to see what they sent the lead.
 
----
+Check: the `[alice]` and `[bob]` lines mix together, because both run at the same time.
 
-## Exercise 2: Trace the Message Flow
+## Exercise 2: follow one message
+Goal: see a message go in and come out.
 
-**Goal**: Understand the inbox append/drain pattern.
+1. Spawn a teammate with a slow task, such as writing three files.
+2. While it works, ask the lead to send it a note.
+3. Before the teammate reads it, run `cat .team/inbox/alice.jsonl` in a second terminal.
+4. Run the same command after the next `[alice]` line.
 
-1. Spawn a teammate and send it a message
-2. Before the teammate reads its inbox, check the file: `cat .team/inbox/alice.jsonl`
-3. After the teammate processes the message, check again — the file should be empty (drained)
-4. Send another message and repeat
+Check: the note is in the file at first. After the teammate reads it, the file is empty.
 
-**Checkpoint**: Messages accumulate in the JSONL file until drained (read + cleared).
+## Exercise 3: answer a broadcast
+Goal: make every teammate reply to a broadcast.
 
----
+1. Find the teammate `system` text in `_teammate_loop`.
+2. Add this line: "When you get a broadcast, send 'got it' to lead."
+3. Spawn two teammates with slow tasks. Then ask the lead to broadcast a note.
+4. Type `/inbox`.
 
-## Exercise 3: Add a Broadcast Response
+Check: the lead got one `got it` from each teammate that was still working.
 
-**Goal**: Implement team-wide acknowledgment.
+## Exercise 4: a team dashboard
+Goal: see the whole team in one view.
 
-1. After the lead broadcasts a message, each teammate should auto-reply with "Acknowledged"
-2. Modify the teammate's system prompt to include: "When you receive a broadcast, acknowledge it"
-3. Broadcast a message and verify all teammates respond
-4. Check the lead's inbox for acknowledgments
+1. Add a `/dashboard` command to `main`.
+2. For each teammate, show its name, role and status.
+3. Also show how many messages wait in its inbox. Count the lines in the file, but do not clear it.
 
-**Checkpoint**: Broadcasts trigger responses from all active teammates.
-
----
-
-## Exercise 4: Implement Team Status Dashboard
-
-**Goal**: Build a real-time team overview.
-
-1. Add a `/dashboard` REPL command that shows:
-   - Each teammate's name, role, and status
-   - Number of unread messages in each inbox
-   - Time since last activity
-2. Read inbox files without draining (peek, don't consume)
-3. Format as a clean table
-
-**Checkpoint**: A single command gives you full visibility into team state.
+Check: one command shows the whole team, and running it does not empty any inbox.
